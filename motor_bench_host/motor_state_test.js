@@ -1761,9 +1761,10 @@ try {
   const clickBody = ui.match(/r\('enable'\)\.onclick = \(\) => \{([\s\S]*?)\n    \};/)[1];
   const handle = server.match(/function handleCommand\(cmd\) \{[\s\S]*?\n\}/)[0];
   const writes = [];
+  const broadcasts = [];
   const context = { Buffer, Number, buildEnable, buildSetRef, buildPositionStep,
-    buildAllStop, buildUnbind,
-    writeToSerial: (buf) => writes.push(buf), broadcast: () => {} };
+    buildAllStop, buildUnbind, buildDmScanStart, buildDmScanCancel,
+    writeToSerial: (buf) => writes.push(buf), broadcast: (msg) => broadcasts.push(msg) };
   vm.runInNewContext(handle, context);
   context.handleCommand({type:'positionStep',channelId:0,requestId:5,delta:45,tolerance:2.25});
   const extendedStep = new FrameParser().push(writes.pop())[0];
@@ -1792,6 +1793,19 @@ try {
   assert.equal(frames.length, 1);
   assert.equal(frames[0].payload[1], 0);
   console.log('PASS browser enable forwards the displayed zero/nonzero target, confirmation and stop');
+  writes.length = 0; broadcasts.length = 0;
+  context.handleCommand({ type: 'dmScanStart', canBus: 2, firstId: 3, lastId: 9 });
+  let scanFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(scanFrame.type, FrameType.DM_SCAN_START);
+  assert.deepEqual([...scanFrame.payload], [2, 3, 9]);
+  context.handleCommand({ type: 'dmScanCancel' });
+  scanFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(scanFrame.type, FrameType.DM_SCAN_CANCEL);
+  assert.equal(scanFrame.payload.length, 0);
+  context.handleCommand({ type: 'dmScanStart', canBus: 1, firstId: 9, lastId: 3 });
+  assert.equal(writes.length, 0, 'invalid scan range must not reach serial');
+  assert.match(broadcasts.at(-1)?.message ?? '', /range|范围/i);
+  console.log('PASS backend DM scan start/cancel framing and range validation');
   click(new Map(), 1, num, () => true, (cmd) => context.handleCommand(cmd), () => false);
   assert.equal(writes.length, 0, 'a fresh or unbound page must not enable an old board channel');
   context.handleCommand({ type: 'resetChannels' });

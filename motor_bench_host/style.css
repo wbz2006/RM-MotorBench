@@ -260,6 +260,19 @@ button.motor-remove:hover:not(:disabled) { color: var(--danger); background: var
 .registry-form label { display: flex; flex-direction: column; gap: 6px; color: var(--text-dim); font-size: 10px; min-width: 0; }
 .registry-form label:first-of-type { flex: 1 1 145px; }
 .registry-form select { font-size: 12px; width: 100%; }
+.dm-scan { flex: 1 0 100%; display: grid; gap: 8px; padding: 11px 12px; border: 1px dashed var(--line-strong); border-radius: var(--radius); background: var(--panel); }
+.dm-scan-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dm-scan-heading strong { font-size: 11px; font-weight: 500; color: var(--text-dim); }
+.dm-scan-heading span { font-size: 10px; color: var(--muted); }
+.dm-scan-controls { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.dm-scan-controls label { display: flex; flex-direction: column; gap: 4px; color: var(--text-dim); font-size: 10px; }
+.dm-scan-controls input { width: 76px; }
+.dm-scan-controls button { font-size: 11px; }
+.dm-scan-status { margin: 0; }
+.dm-scan-results { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.dm-scan-results:empty { display: none; }
+.dm-scan-result { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); font: 11px var(--mono); color: var(--text-dim); }
+.dm-scan-result button { font-size: 11px; padding: 5px 10px; min-height: 30px; }
 .registry-form-actions { display: flex; flex: 1 0 100%; justify-content: flex-end; gap: 8px; }
 .registry-form-actions button { font-size: 12px; }
 .id-input { display: flex; align-items: center; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--panel-3); }

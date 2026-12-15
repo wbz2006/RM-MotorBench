@@ -21,6 +21,9 @@ import {
   MOTOR_ID_MAX,
   LoopType,
   boardLabelFromFlags,
+  DM_SCAN_ID_MIN,
+  DM_SCAN_ID_MAX,
+  DmScanState,
 } from './protocol.js';
 import { ensureChart, getChartIfExists, dropChart } from './chart.js';
 import { LoopFishbone } from './fishbone.js';
@@ -62,6 +65,7 @@ let serverSupportsReset = false;
 let serverSupportsLoop = false;
 let serverSupportsPositionStep = false;
 let serverSupportsStepTolerance = false;
+let serverSupportsDmScan = false;
 let firmwareSupportsPositionStep = false;
 let firmwareSupportsShaftPosition = false;
 let firmwareSupportsPositionReady = false;
@@ -79,6 +83,168 @@ const boundLoopMasks = new Map();
 const pendingLoopChanges = new Map();
 const pendingPidApplies = new Map();
 const channelCalculators = new Map();
+
+/* ---------------- 达妙主动扫描 ---------------- */
+const DM_SCAN_TIMEOUT_MS = 4000;
+let dmScanActive = false;
+let dmScanTimer = null;
+let dmScanBus = 1;
+let dmScanResults = [];
+
+function clearDmScanTimer() {
+  if (dmScanTimer) { clearTimeout(dmScanTimer); dmScanTimer = null; }
+}
+
+function setDmScanStatus(text, isError = false) {
+  const el = $('#dmScanStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `hint dm-scan-status${isError ? ' error' : ''}`;
+}
+
+function formatDmScanId(value) {
+  return `0x${Number(value).toString(16).toUpperCase().padStart(2, '0')}`;
+}
+
+function renderDmScan() {
+  const start = $('#dmScanStart');
+  const cancel = $('#dmScanCancel');
+  if (start) start.disabled = !serialConnected || !serverSupportsDmScan || dmScanActive;
+  if (cancel) cancel.disabled = !dmScanActive;
+  for (const id of ['#dmScanFirst', '#dmScanLast']) {
+    const input = $(id);
+    if (input) input.disabled = dmScanActive;
+  }
+  const list = $('#dmScanResults');
+  if (!list) return;
+  list.replaceChildren();
+  for (const found of dmScanResults) {
+    const item = document.createElement('li');
+    item.className = 'dm-scan-result';
+    item.dataset.id = formatDmScanId(found.id);
+    item.dataset.master = formatDmScanId(found.masterId);
+    const label = document.createElement('span');
+    label.textContent = `CAN${found.bus} · 设备 ID ${formatDmScanId(found.id)} · Master ID ${formatDmScanId(found.masterId)}`
+      + ` · 应答帧 0x${found.replyId.toString(16).toUpperCase().padStart(3, '0')} · DLC ${found.dlc}`;
+    const use = document.createElement('button');
+    use.type = 'button';
+    use.className = 'ghost';
+    use.textContent = '填入表单';
+    use.title = '仅填入总线、TX 与 Master ID；型号需手动选择';
+    use.onclick = () => fillDmScanResult(found);
+    item.append(label, use);
+    list.appendChild(item);
+  }
+}
+
+function resetDmScan(message = '连接控制板后可在空闲时扫描。', isError = false) {
+  clearDmScanTimer();
+  dmScanActive = false;
+  dmScanBus = 1;
+  dmScanResults = [];
+  setDmScanStatus(message, isError);
+  renderDmScan();
+}
+
+function fillDmScanResult(found) {
+  if (found.bus !== 1 && found.bus !== 2) return;
+  $('#addBus').value = String(found.bus);
+  $('#addId').value = formatDmScanId(found.id).slice(2);
+  $('#addRxId').value = formatDmScanId(found.masterId).slice(2);
+  showAddMsg('已填入扫描结果（TX / Master ID）。型号不会自动更改，请手动选择达妙 DM4310 或 DM8009P，再点击添加。', false);
+  $('#addKind').focus();
+}
+
+function startDmScan() {
+  if (!serialConnected) { setDmScanStatus('请先连接控制板。', true); return; }
+  if (!serverSupportsDmScan) { setDmScanStatus('后台版本过旧 · 请重启上位机服务', true); return; }
+  if (dmScanActive) return;
+  if ([...telemetryByChannel.values()].some((t) => t.enabled)) {
+    setDmScanStatus('请先停止所有已使能通道，再扫描达妙电机。', true);
+    return;
+  }
+  const bus = Number($('#addBus').value);
+  const first = Number($('#dmScanFirst').value);
+  const last = Number($('#dmScanLast').value);
+  if ((bus !== 1 && bus !== 2) ||
+      !Number.isInteger(first) || !Number.isInteger(last) ||
+      first < DM_SCAN_ID_MIN || last > DM_SCAN_ID_MAX || first > last) {
+    setDmScanStatus(`扫描范围需为 ${DM_SCAN_ID_MIN}~${DM_SCAN_ID_MAX}，且起始 ID 不大于结束 ID。`, true);
+    return;
+  }
+  clearDmScanTimer();
+  dmScanActive = true;
+  dmScanBus = bus;
+  dmScanResults = [];
+  setDmScanStatus(`正在扫描 CAN${bus} ID ${first}~${last}…`);
+  renderDmScan();
+  send({ type: 'dmScanStart', canBus: bus, firstId: first, lastId: last });
+  dmScanTimer = setTimeout(() => {
+    dmScanTimer = null;
+    if (!dmScanActive) return;
+    dmScanActive = false;
+    setDmScanStatus('控制板未响应达妙扫描，请确认固件为 1.28 或更新后重试。', true);
+    renderDmScan();
+  }, DM_SCAN_TIMEOUT_MS);
+}
+
+function cancelDmScan() {
+  if (!dmScanActive) return;
+  send({ type: 'dmScanCancel' });
+  setDmScanStatus('正在取消扫描…');
+}
+
+function handleDmScanReport(report) {
+  if (!dmScanActive) {
+    if (report.state === DmScanState.CANCELED && report.bus === 0) {
+      setDmScanStatus(report.result === MBResult.OK ? '扫描已取消。' : (MBResultText[report.result] ?? `扫描失败（错误码 ${report.result}）`), report.result !== MBResult.OK);
+      renderDmScan();
+    }
+    return;
+  }
+  if (report.result !== MBResult.OK) {
+    clearDmScanTimer();
+    dmScanActive = false;
+    setDmScanStatus(MBResultText[report.result] ?? `扫描失败（错误码 ${report.result}）`, true);
+    renderDmScan();
+    return;
+  }
+  switch (report.state) {
+    case DmScanState.RUNNING:
+      dmScanBus = report.bus;
+      setDmScanStatus(`正在扫描 CAN${report.bus} ID ${report.firstId}~${report.lastId}…`);
+      break;
+    case DmScanState.FOUND:
+      dmScanBus = report.bus;
+      dmScanResults.push({
+        bus: report.bus,
+        id: report.currentId,
+        masterId: report.masterId,
+        replyId: report.replyId,
+        dlc: report.dlc,
+      });
+      setDmScanStatus(`已发现设备 ID ${formatDmScanId(report.currentId)}（Master ID ${formatDmScanId(report.masterId)}），继续扫描…`);
+      break;
+    case DmScanState.DONE:
+      clearDmScanTimer();
+      dmScanActive = false;
+      setDmScanStatus(`扫描完成：发现 ${report.foundCount} 台达妙电机。请手动选择型号并确认填入。`);
+      break;
+    case DmScanState.CANCELED:
+      clearDmScanTimer();
+      dmScanActive = false;
+      setDmScanStatus('扫描已取消，过滤器已恢复。');
+      break;
+    case DmScanState.ERROR:
+      clearDmScanTimer();
+      dmScanActive = false;
+      setDmScanStatus(`扫描失败（错误码 ${report.result}）`, true);
+      break;
+    default:
+      break;
+  }
+  renderDmScan();
+}
 
 function cancelPidResume(i) {
   const pending = pendingPidApplies.get(i);
@@ -238,7 +404,15 @@ function setAddFormOpen(open) {
     showRegistryMsg('');
     refreshAddHint();
     $('#addKind').focus();
-  } else $('#openAddMotor').focus();
+  } else {
+    if (dmScanActive) {
+      send({ type: 'dmScanCancel' });
+      clearDmScanTimer();
+      dmScanActive = false;
+      renderDmScan();
+    }
+    $('#openAddMotor').focus();
+  }
 }
 
 /**
@@ -1426,6 +1600,8 @@ function bindEvents() {
     $('#addForm').scrollIntoView({ block: 'center' });
   };
   $('#cancelAddMotor').onclick = () => setAddFormOpen(false);
+  $('#dmScanStart').onclick = startDmScan;
+  $('#dmScanCancel').onclick = cancelDmScan;
   $('#addForm').onkeydown = (event) => {
     if (event.key === 'Escape') setAddFormOpen(false);
     if (event.key === 'Enter' && event.target.tagName === 'INPUT') {
@@ -1811,6 +1987,8 @@ ws.onclose = () => {
   serverSupportsLoop = false;
   serverSupportsPositionStep = false;
   serverSupportsStepTolerance = false;
+  serverSupportsDmScan = false;
+  resetDmScan('服务已断开。');
   firmwareSupportsPositionStep = false;
   firmwareSupportsShaftPosition = false;
   firmwareSupportsPositionReady = false;
@@ -1893,6 +2071,12 @@ ws.onmessage = (ev) => {
       serverSupportsLoop = msg.capabilities?.includes('setLoop') === true;
       serverSupportsPositionStep = msg.capabilities?.includes('positionStep') === true;
       serverSupportsStepTolerance = msg.capabilities?.includes('positionStepTolerance') === true;
+      serverSupportsDmScan = msg.capabilities?.includes('dmScan') === true;
+      if (!dmScanActive) {
+        if (!serverSupportsDmScan) setDmScanStatus('后台版本过旧 · 请重启上位机服务', true);
+        else if (serialConnected) setDmScanStatus('可扫描所选总线的达妙电机；只填表，不自动选择型号或使能。');
+        renderDmScan();
+      }
       if (!serverSupportsReset) {
         channelResetError = '后台版本过旧 · 请重启上位机服务';
         showRegistryMsg(channelResetError, true);
@@ -1930,6 +2114,10 @@ ws.onmessage = (ev) => {
         setText($('#wifiStatus'), 'ESP32-S3 Wi-Fi 已断开，后台正在自动重连…');
       }
       if (sameConnection) break;
+      resetDmScan(!msg.open
+        ? '连接已关闭，扫描已清除。'
+        : serverSupportsDmScan ? '可扫描所选总线的达妙电机；只填表，不自动选择型号或使能。' : '后台版本过旧 · 请重启上位机服务',
+        msg.open && !serverSupportsDmScan);
       inventoryReceived = false;
       $('#connectionError').hidden = true;
       $('#fwText').textContent = '';
@@ -2251,7 +2439,18 @@ ws.onmessage = (ev) => {
       break;
     }
 
+    case 'dmScanReport': {
+      if (msg.data) handleDmScanReport(msg.data);
+      break;
+    }
+
     case 'error': {
+      if (dmScanActive) {
+        clearDmScanTimer();
+        dmScanActive = false;
+        setDmScanStatus(msg.message, true);
+        renderDmScan();
+      }
       for (const i of pendingPidApplies.keys()) cancelPidResume(i);
       stopAllPrograms('通信出错 · 自动输出已停止', true);
       if (channelResetPending) {
@@ -2305,6 +2504,7 @@ function updateWorkspaceStatus() {
 buildChannels();
 
 renderMotorList();
+renderDmScan();
 
 document.querySelector('[data-open-calculator]').addEventListener('click', () => {
   const first = channelIds()[0];

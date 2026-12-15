@@ -3556,7 +3556,32 @@ console.log('\n== 42. DM discovery protocol and form fill ==');
   check('DM scan report rejects invalid DLC', parseDmScanReport(badDlc) === null);
   check('BUSY result has explicit text', MBResult.BUSY === 11 && /操作忙/.test(MBResultText[MBResult.BUSY]));
 
-
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('add-motor form exposes DM scan range, start/cancel and results',
+    /id="dmScanFirst"/.test(html) && /id="dmScanLast"/.test(html)
+    && /id="dmScanStart"/.test(html) && /id="dmScanCancel"/.test(html)
+    && /id="dmScanStatus"/.test(html) && /id="dmScanResults"/.test(html)
+    && /型号/.test(html));
+  const fill = ui.match(/function fillDmScanResult\(found\) \{[\s\S]*?\n\}/)?.[0] || '';
+  check('scan result only fills bus/TX/Master and never changes model, sends or enables',
+    fill.includes("$('#addBus').value") && fill.includes("$('#addId').value")
+    && fill.includes("$('#addRxId').value") && !/addKind[^\n]*\.value\s*=/.test(fill)
+    && !/\bsend\(/.test(fill) && !/\.click\(/.test(fill));
+  check('DM scan UI blocks while a channel is enabled and handles cancel',
+    /telemetryByChannel\.values\(\)\]\.some\(\(t\) => t\.enabled\)/.test(ui)
+    && /type:\s*'dmScanStart'/.test(ui) && /type:\s*'dmScanCancel'/.test(ui)
+    && /dmScanResults/.test(ui));
+  check('DM scan result rows render frame/master markers and form-fill buttons',
+    /dataset\.id/.test(ui) && /dataset\.master/.test(ui)
+    && /填入表单/.test(ui) && /\.dm-scan-result/.test(css));
+  check('server advertises dmScan, forwards requests and broadcasts reports',
+    /'dmScan'/.test(server) && /case 'dmScanStart'/.test(server)
+    && /case 'dmScanCancel'/.test(server) && /FrameType\.DM_SCAN_REPORT/.test(server)
+    && /parseDmScanReport/.test(server) && /type:\s*'dmScanReport'/.test(server));
+}
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
 process.exit(failures === 0 ? 0 : 1);
