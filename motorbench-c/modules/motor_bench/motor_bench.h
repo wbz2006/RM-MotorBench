@@ -206,7 +206,7 @@ typedef struct
 {
     uint8_t kind;    /* MB_MotorKind_e:1=6020 2=3508 3=2006 4=DM */
     uint8_t can_bus; /* 1=CAN1 2=CAN2 */
-    uint8_t motor_id;/* 电调拨码 ID(DJI 系 1~8;DM 系即 tx_id) */
+    uint8_t motor_id;/* 电调拨码 ID(DJI 系:GM6020 1~7、M3508/M2006 1~8;DM 系即 tx_id) */
     uint16_t rx_id;  /* 反馈 ID(接收用),小端。DJI 系必须填 0 */
 } MB_MotorAddReq_s;
 
@@ -542,7 +542,7 @@ uint8_t MotorBenchGetLinkType(void);
  *
  * @param kind     电机种类(MB_MotorKind_e)
  * @param can_bus  1=CAN1 2=CAN2
- * @param motor_id 电调拨码 ID(DJI 系 1~8;DM 系即发送用 tx_id)
+ * @param motor_id 电调拨码 ID(DJI 系:GM6020 1~7、M3508/M2006 1~8;DM 系即发送用 tx_id)
  * @param rx_id    反馈 ID(接收用)。DJI 系必须传 0 —— 驱动内部按规则计算;
  *                 DM 系传用户指定的接收 ID,不能为 0
  * @param out_ch   输出:该电机占用的通道号
@@ -602,7 +602,7 @@ void MotorBenchSetMotorFactory(MB_MotorFactory_t factory, MB_MotorDestroy_t dest
  *
  * @param kind       电机种类
  * @param can_bus    1=CAN1 2=CAN2
- * @param motor_id   电调 ID(DJI 系 1~8,达妙 1~4)
+ * @param motor_id   电调 ID(DJI 系:GM6020 1~7、M3508/M2006 1~8;达妙 1~4)
  * @param rx_id      反馈 ID。DJI 系必须传 0(驱动内部算);DM 系传接收 ID
  * @param outer_loop 外层闭环。**位掩码,可叠加**:
  *                    OPEN_LOOP(0) / CURRENT_LOOP(1) / SPEED_LOOP(2) / ANGLE_LOOP(4)

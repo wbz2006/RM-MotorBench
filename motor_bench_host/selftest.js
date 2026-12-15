@@ -49,6 +49,7 @@ import {
   RX_ID_MAX,
   MOTOR_ID_MIN,
   MOTOR_ID_MAX,
+  motorIdMax,
 } from './protocol.js';
 import { LowPass } from './chart.js';
 import { readFileSync } from 'node:fs';
@@ -1608,6 +1609,7 @@ console.log('\n== 26. CAN rx_id collision rules (see CAN_ID冲突说明.md) ==')
   check('GM6020 id=1 -> 0x205', predictRxId(MotorKind.GM6020, 1) === 0x205,
     `got 0x${predictRxId(MotorKind.GM6020, 1).toString(16)}`);
   check('GM6020 id=4 -> 0x208', predictRxId(MotorKind.GM6020, 4) === 0x208);
+  check('GM6020 id=7 -> 0x20B', predictRxId(MotorKind.GM6020, 7) === 0x20B);
   check('M3508 id=1 -> 0x201', predictRxId(MotorKind.M3508, 1) === 0x201);
   check('M3508 id=8 -> 0x208', predictRxId(MotorKind.M3508, 8) === 0x208);
   check('M2006 id=5 -> 0x205', predictRxId(MotorKind.M2006, 5) === 0x205);
@@ -1638,8 +1640,8 @@ console.log('\n== 26. CAN rx_id collision rules (see CAN_ID冲突说明.md) ==')
     !conflicts({ kind: MotorKind.GM6020, id: 1, bus: 1 },
                { kind: MotorKind.M3508, id: 5, bus: 2 }));
 
-  /* 6020 拨 5~8 落在 0x209~0x20C,与 3508/2006 全段不重叠 */
-  for (let n = 5; n <= 8; n++) {
+  /* 6020 拨 5~7 落在 0x209~0x20B,与 3508/2006 全段不重叠 */
+  for (let n = 5; n <= 7; n++) {
     check(`GM6020 id=${n} conflicts with nothing in the 3508/2006 range`,
       ![1, 2, 3, 4, 5, 6, 7, 8].some((j) => predictRxId(MotorKind.GM6020, n)
         === predictRxId(MotorKind.M3508, j)));
@@ -2001,17 +2003,24 @@ console.log('\n== 27. add-motor panel: conflict hint and available-ID list ==');
       ids(free) === ids([1,2,3,4,6,7,8]));
   }
 
-  /* ---- 6020 拨 5~8 落在独享区间,不占任何 3508/2006 的 ID ---- */
-  for (let n = 5; n <= 8; n++) {
+  /* ---- 6020 拨 5~7 落在独享区间,不占任何 3508/2006 的 ID ---- */
+  for (let n = 5; n <= 7; n++) {
     const free = availableIds(1, inv([[MotorKind.GM6020, 1, n]]), MotorKind.M3508);
     check(`GM6020#${n} blocks no M3508 id`, free.length === 8, `free=${ids(free)}`);
   }
+
+  /* ---- 型号硬件上限:GM6020 只有 1~7,C620/C610 为 1~8 ---- */
+  check('motorIdMax: GM6020 is 7, M3508/M2006 are 8',
+    motorIdMax(MotorKind.GM6020) === 7 && motorIdMax(MotorKind.M3508) === 8
+    && motorIdMax(MotorKind.M2006) === 8);
+  check('availableIds for GM6020 never offers ID 8',
+    ids(availableIds(1, [], MotorKind.GM6020)) === ids([1,2,3,4,5,6,7]));
 
   /* ---- 总线隔离 ---- */
   {
     const inv1 = inv([[MotorKind.M3508, 1, 5]]);
     check('CAN1 occupancy does not affect CAN2',
-      availableIds(2, inv1, MotorKind.GM6020).length === 8);
+      availableIds(2, inv1, MotorKind.GM6020).length === 7);
     check('but the same bus is affected',
       !availableIds(1, inv1, MotorKind.GM6020).includes(1));
   }
@@ -2053,7 +2062,7 @@ console.log('\n== 27. add-motor panel: conflict hint and available-ID list ==');
     check('message lists the available ids (user requirement ②)',
       /可用 ID/.test(msg), msg);
     check('message points out the overlap-free 6020 range',
-      /5~8/.test(msg), msg);
+      /5~7/.test(msg) && /0x209~0x20B/.test(msg), msg);
 
     /* 3508 与 2006 同 ID —— 最容易被忽略的一类冲突 */
     const msg2 = describeConflict(1, inv([[MotorKind.M3508, 1, 3]]), MotorKind.M2006, 3);

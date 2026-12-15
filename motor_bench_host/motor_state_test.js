@@ -958,6 +958,32 @@ static uint8_t create_profile(MB_MotorKind_e kind, uint8_t bus, uint8_t id, uint
     if (result == MB_OK) profile_motors[kind == MB_MOTOR_DM8009P] = *out;
     return result;
 }
+static int dji_id_range(void) {
+    MotorBenchInitUSB();
+    MotorBenchSetMotorFactory(BenchMotorFactory, BenchMotorDestroy);
+    uint8_t slot;
+    uint8_t free_before = CANGetFilterFree(&hcan1);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 8, 0, &slot) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 0, 0, &slot) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchGetInventoryCount() == 0 && CANGetFilterFree(&hcan1) == free_before);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 8, 0, &slot) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchGetInventoryCount() == 1 && CANGetFilterFree(&hcan1) == free_before - 1);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 7, 0, &slot) == MB_OK);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_GM6020, 1, 1, 0) == MB_OK);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_GM6020, 1, 7, 0) == MB_OK);
+    CHECK(MotorBenchGetInventoryCount() == 0 && CANGetFilterFree(&hcan1) == free_before);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 8, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 9, 0, &slot) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchGetInventoryCount() == 1);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_M3508, 1, 8, 0) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M2006, 1, 8, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M2006, 1, 9, 0, &slot) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_M2006, 1, 8, 0) == MB_OK);
+    CHECK(MotorBenchGetInventoryCount() == 0 && CANGetFilterFree(&hcan1) == free_before);
+    if (!failures) puts("PASS DJI ID ranges: GM6020 1..7, M3508/M2006 1..8, rejected adds leave inventory/filters unchanged");
+    return failures ? 1 : 0;
+}
 static int dm_profiles(void) {
     MotorBenchInitUSB();
     MotorBenchSetMotorFactory(create_profile, BenchMotorDestroy);
@@ -1409,6 +1435,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef DM8009P_T_MAX
     if (argc == 2 && !strcmp(argv[1], "dm-profiles")) return dm_profiles();
+    if (argc == 2 && !strcmp(argv[1], "dji-id-range")) return dji_id_range();
 #ifdef MB_SPEED_ACCEL_RAD
     if (argc == 2 && !strcmp(argv[1], "dm-speed-ramp")) return dm_speed_ramp();
     if (argc == 3 && !strcmp(argv[1], "shared-speed-ramp")) return shared_speed_ramp(atoi(argv[2]));
@@ -1889,6 +1916,10 @@ int main(void) {
     assert.equal(report.speed.MaxOut, 54);
     assert.equal(report.angle.MaxOut, 45);
     console.log(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
+  }
+  {
+    const output = execFileSync(exe, ['dji-id-range'], { env, encoding: 'utf8', stdio: 'pipe' });
+    process.stdout.write(output);
   }
   {
     const speed = buildSetPid(1, 0, { Kp: 0.05, Ki: 0, Kd: 0, MaxOut: 0.375, IntegralLimit: 0.125, scaledLimits: true });

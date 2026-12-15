@@ -133,7 +133,14 @@ if (!process.versions.electron) {
       assert.equal(await evaluate('document.activeElement.id'), 'addKind');
       await evaluate('document.querySelector("#addKind").value = "4"; document.querySelector("#addKind").dispatchEvent(new Event("change"))');
       assert.match(await text('#addIdHelp'), /Master ID/);
+      await evaluate('document.querySelector("#addKind").value = "1"; document.querySelector("#addKind").dispatchEvent(new Event("change")); document.querySelector("#addId").value = "8"');
+      assert.match(await text('#addIdHelp'), /GM6020 电调 ID 填 1～7/);
+      const djiAddsBefore = commands.filter(c => c.type === 'addMotor').length;
+      await click('#addMotor');
+      assert.equal(commands.filter(c => c.type === 'addMotor').length, djiAddsBefore, 'GM6020 ID 8 is rejected in the browser');
+      assert.match(await text('#addMsg'), /ID 需填 1~7/);
       await evaluate('document.querySelector("#addKind").value = "2"; document.querySelector("#addKind").dispatchEvent(new Event("change")); document.querySelector("#addId").value = "2"');
+      assert.match(await text('#addIdHelp'), /电调 ID 填 1～8/);
       await click('#addMotor');
       await until(() => commands.some(c => c.type === 'addMotor'), 'add request');
       assert.equal(await evaluate('document.querySelectorAll(".channel").length'), 0, 'request alone does not create a channel');
