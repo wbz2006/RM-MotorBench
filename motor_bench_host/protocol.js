@@ -34,6 +34,8 @@ export const FrameType = {
   ALL_STOP: 0x05,
   QUERY: 0x06,
   INVENTORY_QUERY: 0x07,
+  CAN_DIAG_SET: 0x11,
+  CAN_DIAG_QUERY: 0x12,
   MOTOR_ADD: 0x08,
   MOTOR_REMOVE: 0x09,
   PID_SET: 0x0a,
@@ -43,6 +45,7 @@ export const FrameType = {
   POSITION_STEP: 0x0e,
   TELEMETRY: 0x81,
   INVENTORY_REPORT: 0x82,
+  CAN_DIAG_REPORT: 0x91,
   MOTOR_ADD_ACK: 0x8a,
   PID_REPORT: 0x8b,
   PID_SET_ACK: 0x8c,
@@ -473,6 +476,131 @@ export function parseInventory(payload) {
     });
   }
   return { count, items };
+}
+
+/* ---------------- 被动 CAN 诊断 ---------------- */
+
+export const CAN_DIAG_MAX_IDS = 8;
+export const CAN_DIAG_FRESH_MS = 1000;
+export const CAN_DIAG_BUS_MASK_MAX = 0x03;
+export const CanDiagHealth = {
+  TRAFFIC: 0x01,
+  FRESH: 0x02,
+  STALE: 0x04,
+  MORE_IDS: 0x08,
+};
+
+/**
+ * 构造被动诊断启停帧(负载 1 字节总线掩码:bit0=CAN1 bit1=CAN2,0=停止)
+ * @param {number} mask 0..3
+ */
+export function buildCanDiagSet(mask) {
+  if (!Number.isInteger(mask) || mask < 0 || mask > CAN_DIAG_BUS_MASK_MAX) {
+    throw new RangeError('can diag mask must be an integer 0..3');
+  }
+  return buildFrame(FrameType.CAN_DIAG_SET, Buffer.from([mask]));
+}
+
+/** 构造诊断快照查询帧 */
+export function buildCanDiagQuery() {
+  return buildFrame(FrameType.CAN_DIAG_QUERY, Buffer.alloc(0));
+}
+
+/**
+ * 解析 CAN 诊断报告。
+ * 负载布局:result(1) active_mask(1) bus(1) health(1) total_frames(2 LE)
+ *           last_age_ms(2 LE) id_count(1),后跟 id_count 条
+ *           {id(2 LE), count(2 LE), age_ms(2 LE)}。
+ * @param {Buffer} payload
+ */
+export function parseCanDiagReport(payload) {
+  if (!Buffer.isBuffer(payload) || payload.length < 9) return null;
+  const result = payload[0];
+  const activeMask = payload[1];
+  const bus = payload[2];
+  const health = payload[3];
+  const totalFrames = payload.readUInt16LE(4);
+  const lastAgeMs = payload.readUInt16LE(6);
+  const idCount = payload[8];
+  if ((activeMask & ~CAN_DIAG_BUS_MASK_MAX) !== 0) return null;
+  if (bus > 2) return null;
+  if (idCount > CAN_DIAG_MAX_IDS) return null;
+  if (payload.length !== 9 + idCount * 6) return null;
+  const entries = [];
+  for (let i = 0; i < idCount; i++) {
+    const off = 9 + i * 6;
+    const id = payload.readUInt16LE(off);
+    if (id > 0x7ff) return null;
+    entries.push({
+      id,
+      count: payload.readUInt16LE(off + 2),
+      ageMs: payload.readUInt16LE(off + 4),
+    });
+  }
+  return { result, activeMask, bus, health, totalFrames, lastAgeMs, idCount, entries };
+}
+
+/**
+ * 把被动监听看到的 CAN 报文 ID 解释为报文 ID 与可能的设备 ID/型号。
+ *
+ * @param {number} bus       监听总线(1=CAN1,2=CAN2)
+ * @param {number} frameId   实际报文 ID(标准帧 11 位)
+ * @param {Array}  inventory 板端已登记电机清单
+ * @returns {{frameId:number, registered:boolean, deviceId:number|null,
+ *            deviceIds:number[], model:string, deviceLabel:string}}
+ *
+ * @note 先在同一总线已登记清单里精确匹配 rx_id,避免把已登记的 DM 等
+ *   自定义反馈 ID 误当成 DJI 固定段。未登记时再按 DJI 反馈段推断:
+ *     M3508/M2006 反馈 0x201..0x208 → 拨码 ID = frameId - 0x200
+ *     GM6020      反馈 0x205..0x20C → 拨码 ID = frameId - 0x204
+ *   0x205..0x208 属两者重叠段,无法只凭报文 ID 确定设备 ID/型号,必须并列提示。
+ *   不同 CAN 总线是独立 ID 空间,清单匹配严格按 bus 过滤。
+ */
+export function describeCanFrameId(bus, frameId, inventory = []) {
+  for (const m of inventory || []) {
+    if (!m || m.canBus !== bus) continue;
+    const rx = Number.isInteger(m.rxId) && m.rxId > 0 ? m.rxId : predictRxId(m.kind, m.motorId);
+    if (rx !== frameId) continue;
+    const model = MotorKindLabel[m.kind] ?? `型号 ${m.kind}`;
+    return {
+      frameId,
+      registered: true,
+      deviceId: m.motorId,
+      deviceIds: [m.motorId],
+      model,
+      deviceLabel: `设备 ID ${m.motorId}（已登记 ${model}）`,
+    };
+  }
+  const hits = [];
+  if (frameId >= 0x201 && frameId <= 0x208) {
+    hits.push({ model: '大疆 M3508 / M2006', deviceId: frameId - 0x200 });
+  }
+  if (frameId >= 0x205 && frameId <= 0x20c) {
+    hits.push({ model: '大疆 GM6020', deviceId: frameId - 0x204 });
+  }
+  if (!hits.length) {
+    return {
+      frameId,
+      registered: false,
+      deviceId: null,
+      deviceIds: [],
+      model: '未识别',
+      deviceLabel: '未登记 / 非 DJI 反馈段',
+    };
+  }
+  const deviceIds = [...new Set(hits.map((h) => h.deviceId))];
+  const model = hits.map((h) => h.model).join(' 或 ');
+  const deviceLabel = hits.length === 1
+    ? `设备 ID ${hits[0].deviceId}（${hits[0].model}）`
+    : `${hits.map((h) => `设备 ID ${h.deviceId}（${h.model}）`).join(' 或 ')}；反馈区间重叠`;
+  return {
+    frameId,
+    registered: false,
+    deviceId: deviceIds.length === 1 ? deviceIds[0] : null,
+    deviceIds,
+    model,
+    deviceLabel,
+  };
 }
 
 /** 板端返回码,需与固件 MB_Result_e 一致 */

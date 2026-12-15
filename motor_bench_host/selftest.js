@@ -24,6 +24,11 @@ import {
   buildMotorAdd,
   buildMotorRemove,
   parseMotorAddAck,
+  buildCanDiagSet,
+  buildCanDiagQuery,
+  parseCanDiagReport,
+  CanDiagHealth,
+  describeCanFrameId,
   buildSetPid,
   buildPidQuery,
   buildUnbind,
@@ -3504,6 +3509,113 @@ console.log('\n== 41. ESP32-S3 Wi-Fi link and link-loss motor stop ==');
   check('link loss is detected by the host heartbeat timeout',
     /#define\s+MB_LINK_TIMEOUT_COUNT\s+150\b/.test(firmware)
     && /MotorBenchLinkLostCallback/.test(firmware));
+}
+
+console.log('\n== 42. passive CAN diagnostics protocol ==');
+{
+  check('CAN diagnostic frame types match firmware',
+    FrameType.CAN_DIAG_SET === 0x11 && FrameType.CAN_DIAG_QUERY === 0x12
+    && FrameType.CAN_DIAG_REPORT === 0x91);
+  const set3 = new FrameParser().push(buildCanDiagSet(3))[0];
+  check('diagnostic start carries a one-byte bus mask',
+    set3.type === FrameType.CAN_DIAG_SET && set3.payload.length === 1 && set3.payload[0] === 3);
+  const stop0 = new FrameParser().push(buildCanDiagSet(0))[0];
+  check('diagnostic stop is mask 0', stop0.payload[0] === 0);
+  const query = new FrameParser().push(buildCanDiagQuery())[0];
+  check('diagnostic query has empty payload',
+    query.type === FrameType.CAN_DIAG_QUERY && query.payload.length === 0);
+  for (const bad of [-1, 4, 1.5, '3']) {
+    let threw = false;
+    try { buildCanDiagSet(bad); } catch { threw = true; }
+    check(`invalid diagnostic mask ${JSON.stringify(bad)} is rejected`, threw);
+  }
+
+  const payload = Buffer.alloc(9 + 2 * 6);
+  payload[0] = MBResult.OK; payload[1] = 3; payload[2] = 2;
+  payload[3] = CanDiagHealth.TRAFFIC | CanDiagHealth.FRESH | CanDiagHealth.MORE_IDS;
+  payload.writeUInt16LE(145, 4);
+  payload.writeUInt16LE(35, 6);
+  payload[8] = 2;
+  payload.writeUInt16LE(0x205, 9); payload.writeUInt16LE(120, 11); payload.writeUInt16LE(42, 13);
+  payload.writeUInt16LE(0x201, 15); payload.writeUInt16LE(25, 17); payload.writeUInt16LE(35, 19);
+  const rep = parseCanDiagReport(payload);
+  check('diagnostic report round-trips header and entries',
+    rep && rep.result === 0 && rep.activeMask === 3 && rep.bus === 2
+    && rep.totalFrames === 145 && rep.lastAgeMs === 35 && rep.idCount === 2
+    && rep.entries[0].id === 0x205 && rep.entries[0].count === 120 && rep.entries[0].ageMs === 42
+    && rep.entries[1].id === 0x201 && rep.entries[1].count === 25 && rep.entries[1].ageMs === 35);
+  check('truncated diagnostic report is rejected', parseCanDiagReport(payload.subarray(0, -1)) === null);
+  check('wrong entry count is rejected', parseCanDiagReport(payload.subarray(0, 9)) === null);
+  const badBus = Buffer.from(payload); badBus[2] = 3;
+  check('invalid bus number is rejected', parseCanDiagReport(badBus) === null);
+  const badMask = Buffer.from(payload); badMask[1] = 4;
+  check('invalid active bus mask is rejected', parseCanDiagReport(badMask) === null);
+  const badCount = Buffer.from(payload); badCount[8] = 9;
+  check('more than eight IDs is rejected', parseCanDiagReport(badCount) === null);
+  const badId = Buffer.from(payload); badId.writeUInt16LE(0x800, 9);
+  check('extended/out-of-range ID is rejected', parseCanDiagReport(badId) === null);
+}
+
+console.log('\n== 43. CAN diagnostics presentation ==');
+{
+  const f201 = describeCanFrameId(1, 0x201, []);
+  check('0x201 is shown as frame ID with M3508/M2006 device ID 1',
+    f201.frameId === 0x201 && !f201.registered && f201.deviceId === 1
+    && /M3508 \/ M2006/.test(f201.model)
+    && /设备 ID 1/.test(f201.deviceLabel));
+  const f205 = describeCanFrameId(1, 0x205, []);
+  check('0x205 reports overlapping DJI device IDs instead of guessing',
+    f205.deviceId === null && f205.deviceIds.includes(5) && f205.deviceIds.includes(1)
+    && /GM6020/.test(f205.model) && /M3508 \/ M2006/.test(f205.model)
+    && /设备 ID 5/.test(f205.deviceLabel) && /设备 ID 1/.test(f205.deviceLabel)
+    && /重叠/.test(f205.deviceLabel));
+  const f20c = describeCanFrameId(2, 0x20c, []);
+  check('0x20C only matches GM6020 device ID 8',
+    f20c.deviceId === 8 && f20c.deviceIds.length === 1 && /GM6020/.test(f20c.model));
+  const custom = describeCanFrameId(1, 0x302, []);
+  check('unregistered non-DJI ID is not assigned a fake DJI device ID',
+    custom.deviceId === null && custom.deviceIds.length === 0 && /未登记/.test(custom.deviceLabel));
+  const inventory = [
+    { kind: MotorKind.DM, canBus: 1, motorId: 6, rxId: 0x302 },
+    { kind: MotorKind.M3508, canBus: 1, motorId: 3 },
+  ];
+  const regDm = describeCanFrameId(1, 0x302, inventory);
+  check('registered inventory takes precedence for custom RX ID',
+    regDm.registered && regDm.deviceId === 6 && /达妙 DM4310/.test(regDm.deviceLabel));
+  const regDji = describeCanFrameId(1, 0x203, inventory);
+  check('registered DJI feedback resolves to the registered model',
+    regDji.registered && regDji.deviceId === 3 && /M3508/.test(regDji.deviceLabel));
+  const otherBus = describeCanFrameId(2, 0x203, inventory);
+  check('inventory matching keeps CAN1 and CAN2 separate',
+    !otherBus.registered && /M3508 \/ M2006/.test(otherBus.model));
+  const otherCustom = describeCanFrameId(2, 0x302, inventory);
+  check('registered RX ID on CAN1 does not mark same frame on CAN2',
+    !otherCustom.registered && otherCustom.deviceId === null);
+
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('CAN diagnostics panel has bus selectors, start/stop and table',
+    /id="canDiagPanel"/.test(html) && /id="canDiagBus1"/.test(html)
+    && /id="canDiagBus2"/.test(html) && /id="canDiagStart"/.test(html)
+    && /id="canDiagStop"/.test(html) && /id="canDiagRows"/.test(html)
+    && /报文 ID/.test(html) && /设备 ID/.test(html));
+  check('panel distinguishes frame ID and device ID and marks stale rows',
+    /dataset\.frameId/.test(ui) && /describeCanFrameId/.test(ui)
+    && /dataset\.stale/.test(ui) && /已过期/.test(ui));
+  check('UI polls diagnostics and stops with mask 0 on exit',
+    /CAN_DIAG_POLL_MS\s*=\s*300/.test(ui)
+    && /type:\s*'canDiagQuery'/.test(ui)
+    && /type:\s*'canDiagSet',\s*mask:\s*0/.test(ui)
+    && /canDiagPollTimer/.test(ui));
+  check('server advertises canDiag, forwards commands and broadcasts reports',
+    /'canDiag'/.test(server)
+    && /case 'canDiagSet'/.test(server) && /case 'canDiagQuery'/.test(server)
+    && /FrameType\.CAN_DIAG_REPORT/.test(server) && /parseCanDiagReport/.test(server)
+    && /type:\s*'canDiagReport'/.test(server));
+  check('stale and error CAN rows have visible styling',
+    /\[data-stale='1'\]/.test(css) && /\[data-error='1'\]/.test(css));
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

@@ -274,6 +274,22 @@ button.motor-remove:hover:not(:disabled) { color: var(--danger); background: var
 #addRxId { width: 70px; }
 #addMsg:empty { display: none; }
 #addMsg { flex: 1 0 100%; margin-top: 3px; overflow-wrap: anywhere; }
+.panel.can-diag { margin-top: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px 22px; display: grid; gap: 12px; }
+.can-diag-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.can-diag-note { margin: 5px 0 0; color: var(--muted); font-size: 10px; line-height: 1.7; max-width: 720px; }
+.can-diag-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.can-diag-bus { display: inline-flex; align-items: center; gap: 5px; color: var(--text-dim); font: 11px var(--mono); cursor: pointer; }
+.can-diag-status { margin: 0; }
+.can-diag-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 4px; }
+.can-diag-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+.can-diag-table th { padding: 8px 10px; text-align: left; color: var(--muted); font-weight: 500; background: var(--panel-2); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.can-diag-table td { padding: 7px 10px; border-bottom: 1px solid var(--line); color: var(--text-dim); }
+.can-diag-table tr:last-child td { border-bottom: 0; }
+.can-diag-table td:nth-child(2), .can-diag-table td:nth-child(4), .can-diag-table td:nth-child(5) { font-family: var(--mono); }
+.can-diag-empty td { color: var(--muted); text-align: center; }
+.can-diag-table tr[data-stale='1'] td { color: var(--warn); }
+.can-diag-table tr[data-error='1'] td { color: var(--danger); }
+
 .channels-heading { margin-top: 28px; }
 
 /* Independent motor instruments. */

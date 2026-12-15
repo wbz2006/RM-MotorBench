@@ -35,6 +35,9 @@ import {
   buildHeartbeat,
   buildQuery,
   buildInventoryQuery,
+  buildCanDiagSet,
+  buildCanDiagQuery,
+  parseCanDiagReport,
   buildMotorAdd,
   buildMotorRemove,
   buildUnbind,
@@ -223,13 +226,23 @@ function handleCommand(cmd) {
     case 'query':
       writeToSerial(buildQuery());
       break;
+    case 'canDiagSet':
+      if (!Number.isInteger(cmd.mask) || cmd.mask < 0 || cmd.mask > 3) {
+        broadcast({ type: 'error', message: 'CAN 诊断总线掩码必须为 0~3' });
+        break;
+      }
+      writeToSerial(buildCanDiagSet(cmd.mask));
+      break;
+    case 'canDiagQuery':
+      writeToSerial(buildCanDiagQuery());
+      break;
     default:
       broadcast({ type: 'error', message: `未知指令: ${cmd.type}` });
   }
 }
 
 wss.on('connection', (ws) => {
-  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance'];
+  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance', 'canDiag'];
   capabilities.push('wifiTcp');
   broadcast({ type: 'clients', count: wss.clients.size });
   ws.send(JSON.stringify({ type: 'hello', protocol: 'motor-bench/1.0', capabilities }));
@@ -473,6 +486,9 @@ async function openSerial(portPath, baud) {
         } else if (fr.type === FrameType.POSITION_STEP_ACK) {
           const ack = parsePositionStepAck(fr.payload);
           if (ack) broadcast({ type: 'positionStepAck', data: ack });
+        } else if (fr.type === FrameType.CAN_DIAG_REPORT) {
+          const report = parseCanDiagReport(fr.payload);
+          if (report) broadcast({ type: 'canDiagReport', data: report });
         }
       }
       });
