@@ -12,6 +12,8 @@ static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
 static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自增
 static uint32_t can_tx_started[2][3];
 static uint8_t can_tx_tracked[2];
+static uint8_t can_started;
+static void CANServiceInit(void);
 
 static void CANExpireTx(CAN_HandleTypeDef *handle)
 {
@@ -91,6 +93,204 @@ static void CANReleaseFilter(CAN_HandleTypeDef *handle, uint8_t bank)
     HAL_CAN_ConfigFilter(handle, &f);
 
     *CANFilterMaskPtr(handle) &= ~(1u << (bank - CANFilterBankBase(handle)));
+}
+
+/* ---------------- passive CAN diagnostics ---------------- */
+
+typedef struct
+{
+    uint8_t active;
+    uint8_t more_ids;
+    uint8_t bank;
+    uint8_t has_frame;
+    uint16_t total_frames;
+    uint32_t last_frame_ms;
+    uint8_t used[CAN_DIAG_MAX_IDS];
+    uint16_t ids[CAN_DIAG_MAX_IDS];
+    uint16_t counts[CAN_DIAG_MAX_IDS];
+    uint32_t last_seen_ms[CAN_DIAG_MAX_IDS];
+} CAN_DiagState;
+
+static CAN_DiagState can_diag[2];
+
+static uint8_t CANBusIndex(CAN_HandleTypeDef *handle)
+{
+    return handle == &hcan1 ? 0u : 1u;
+}
+
+uint8_t CANStartDiagnostic(CAN_HandleTypeDef *can_handle)
+{
+    if (can_handle != &hcan1 && can_handle != &hcan2)
+        return 0;
+    if (!can_started)
+    {
+        CANServiceInit();
+        can_started = 1;
+    }
+    uint8_t bus = CANBusIndex(can_handle);
+    CAN_DiagState *d = &can_diag[bus];
+    if (d->active)
+        return 1;
+
+    uint16_t *mask = CANFilterMaskPtr(can_handle);
+    uint8_t slot = 0;
+    while (slot < CAN_FILTER_BANK_TOTAL && (*mask & (1u << slot)))
+        slot++;
+    if (slot >= CAN_FILTER_BANK_TOTAL)
+        return 0;
+    *mask |= (uint16_t)(1u << slot);
+
+    CAN_FilterTypeDef f = {0};
+    f.FilterMode = CAN_FILTERMODE_IDMASK;
+    f.FilterScale = CAN_FILTERSCALE_32BIT;
+    f.FilterFIFOAssignment = CAN_RX_FIFO0;
+    f.SlaveStartFilterBank = 14;
+    f.FilterIdHigh = 0;
+    f.FilterIdLow = 0;
+    f.FilterMaskIdHigh = 0;
+    f.FilterMaskIdLow = 0;
+    f.FilterBank = CANFilterBankBase(can_handle) + slot;
+    f.FilterActivation = CAN_FILTER_ENABLE;
+    HAL_CAN_ConfigFilter(can_handle, &f);
+
+    memset(d, 0, sizeof(*d));
+    d->active = 1;
+    d->bank = (uint8_t)f.FilterBank;
+    return 1;
+}
+
+void CANStopDiagnostic(CAN_HandleTypeDef *can_handle)
+{
+    if (can_handle != &hcan1 && can_handle != &hcan2)
+        return;
+    CAN_DiagState *d = &can_diag[CANBusIndex(can_handle)];
+    if (!d->active)
+        return;
+    CANReleaseFilter(can_handle, d->bank);
+    memset(d, 0, sizeof(*d));
+}
+
+uint8_t CANIsDiagnosticActive(CAN_HandleTypeDef *can_handle)
+{
+    if (can_handle != &hcan1 && can_handle != &hcan2)
+        return 0;
+    return can_diag[CANBusIndex(can_handle)].active;
+}
+
+static uint16_t CANDiagClampAge(uint32_t age)
+{
+    return age > 0xFFFFu ? 0xFFFFu : (uint16_t)age;
+}
+
+static void CANRecordDiagFrame(CAN_HandleTypeDef *handle, const CAN_RxHeaderTypeDef *rx)
+{
+    if (!handle || !rx || (rx->IDE != CAN_ID_STD) || (rx->RTR != CAN_RTR_DATA) || rx->StdId > 0x7FFu)
+        return;
+    CAN_DiagState *d = &can_diag[CANBusIndex(handle)];
+    if (!d->active)
+        return;
+
+    uint32_t now = HAL_GetTick();
+    d->has_frame = 1;
+    d->last_frame_ms = now;
+    if (d->total_frames < 0xFFFFu)
+        d->total_frames++;
+
+    uint16_t id = (uint16_t)rx->StdId;
+    uint8_t free_slot = CAN_DIAG_MAX_IDS;
+    uint8_t oldest_slot = 0;
+    uint32_t oldest_age = 0;
+    for (uint8_t i = 0; i < CAN_DIAG_MAX_IDS; i++)
+    {
+        if (!d->used[i])
+        {
+            if (free_slot == CAN_DIAG_MAX_IDS)
+                free_slot = i;
+            continue;
+        }
+        if (d->ids[i] == id)
+        {
+            if (d->counts[i] < 0xFFFFu)
+                d->counts[i]++;
+            d->last_seen_ms[i] = now;
+            return;
+        }
+        uint32_t age = (uint32_t)(now - d->last_seen_ms[i]);
+        if (free_slot == CAN_DIAG_MAX_IDS && age >= oldest_age)
+        {
+            oldest_age = age;
+            oldest_slot = i;
+        }
+    }
+    uint8_t slot = free_slot;
+    if (slot == CAN_DIAG_MAX_IDS)
+    {
+        slot = oldest_slot;
+        d->more_ids = 1;
+    }
+    d->used[slot] = 1;
+    d->ids[slot] = id;
+    d->counts[slot] = 1;
+    d->last_seen_ms[slot] = now;
+}
+
+void CANGetDiagnostic(CAN_HandleTypeDef *can_handle, CAN_DiagReport *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->last_age_ms = 0xFFFFu;
+    if (can_handle != &hcan1 && can_handle != &hcan2)
+        return;
+    CAN_DiagState *d = &can_diag[CANBusIndex(can_handle)];
+    out->active = d->active;
+    if (!d->active)
+        return;
+
+    uint32_t now = HAL_GetTick();
+    out->total_frames = d->total_frames;
+    uint8_t health = 0;
+    if (d->has_frame)
+    {
+        uint16_t age = CANDiagClampAge((uint32_t)(now - d->last_frame_ms));
+        out->last_age_ms = age;
+        health |= CAN_DIAG_HEALTH_TRAFFIC;
+        if (age <= CAN_DIAG_FRESH_MS)
+            health |= CAN_DIAG_HEALTH_FRESH;
+        else
+            health |= CAN_DIAG_HEALTH_STALE;
+    }
+    if (d->more_ids)
+        health |= CAN_DIAG_HEALTH_MORE_IDS;
+    out->health = health;
+
+    uint8_t order[CAN_DIAG_MAX_IDS];
+    uint8_t count = 0;
+    for (uint8_t i = 0; i < CAN_DIAG_MAX_IDS; i++)
+        if (d->used[i])
+            order[count++] = i;
+    for (uint8_t i = 0; i < count; i++)
+    {
+        for (uint8_t j = (uint8_t)(i + 1); j < count; j++)
+        {
+            uint32_t age_i = (uint32_t)(now - d->last_seen_ms[order[i]]);
+            uint32_t age_j = (uint32_t)(now - d->last_seen_ms[order[j]]);
+            if (age_j < age_i)
+            {
+                uint8_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+    out->id_count = count;
+    for (uint8_t i = 0; i < count; i++)
+    {
+        uint8_t idx = order[i];
+        out->entries[i].id = d->ids[idx];
+        out->entries[i].count = d->counts[idx];
+        out->entries[i].age_ms = CANDiagClampAge((uint32_t)(now - d->last_seen_ms[idx]));
+    }
 }
 
 /**
@@ -186,9 +386,10 @@ static void CANServiceInit()
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
 {
-    if (!idx)
+    if (!can_started)
     {
-        CANServiceInit(); // 第一次注册,先进行硬件初始化
+        CANServiceInit(); // 第一次注册或首次诊断,先进行硬件初始化
+        can_started = 1;
     }
 
     /*
@@ -299,21 +500,27 @@ void CANSetDLC(CANInstance *_instance, uint8_t length)
  */
 static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
 {
-    static CAN_RxHeaderTypeDef rxconf; // 同上
-    uint8_t can_rx_buff[8];    
-    
-    HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff); // 从FIFO中获取数据
-    for (size_t i = 0; i < idx; ++i)
-    { // 两者相等说明这是要找的实例
-        if (_hcan == can_instance[i]->can_handle && rxconf.StdId == can_instance[i]->rx_id)
+    /* Drain a bounded batch so a promiscuous diagnostic filter cannot leave
+     * frames queued behind a pending interrupt. Registered dispatch is unchanged. */
+    for (uint8_t batch = 0; batch < 16 && HAL_CAN_GetRxFifoFillLevel(_hcan, fifox) > 0; batch++)
+    {
+        CAN_RxHeaderTypeDef rxconf;
+        uint8_t can_rx_buff[8];
+        if (HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff) != HAL_OK)
+            break;
+        CANRecordDiagFrame(_hcan, &rxconf);
+        for (size_t i = 0; i < idx; ++i)
         {
-            if (can_instance[i]->can_module_callback != NULL) // 回调函数不为空就调用
+            if (_hcan == can_instance[i]->can_handle && rxconf.StdId == can_instance[i]->rx_id)
             {
-                can_instance[i]->rx_len = rxconf.DLC;                      // 保存接收到的数据长度
-                memcpy(can_instance[i]->rx_buff, can_rx_buff, rxconf.DLC); // 消息拷贝到对应实例
-                can_instance[i]->can_module_callback(can_instance[i]);     // 触发回调进行数据解析和处理
+                if (can_instance[i]->can_module_callback != NULL)
+                {
+                    can_instance[i]->rx_len = rxconf.DLC;
+                    memcpy(can_instance[i]->rx_buff, can_rx_buff, rxconf.DLC);
+                    can_instance[i]->can_module_callback(can_instance[i]);
+                }
+                break;
             }
-            return;
         }
     }
 }

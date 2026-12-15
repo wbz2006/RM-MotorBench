@@ -34,6 +34,8 @@ export const FrameType = {
   ALL_STOP: 0x05,
   QUERY: 0x06,
   INVENTORY_QUERY: 0x07,
+  CAN_DIAG_SET: 0x11,
+  CAN_DIAG_QUERY: 0x12,
   MOTOR_ADD: 0x08,
   MOTOR_REMOVE: 0x09,
   PID_SET: 0x0a,
@@ -43,6 +45,7 @@ export const FrameType = {
   POSITION_STEP: 0x0e,
   TELEMETRY: 0x81,
   INVENTORY_REPORT: 0x82,
+  CAN_DIAG_REPORT: 0x91,
   MOTOR_ADD_ACK: 0x8a,
   PID_REPORT: 0x8b,
   PID_SET_ACK: 0x8c,
@@ -473,6 +476,68 @@ export function parseInventory(payload) {
     });
   }
   return { count, items };
+}
+
+/* ---------------- 被动 CAN 诊断 ---------------- */
+
+export const CAN_DIAG_MAX_IDS = 8;
+export const CAN_DIAG_FRESH_MS = 1000;
+export const CAN_DIAG_BUS_MASK_MAX = 0x03;
+export const CanDiagHealth = {
+  TRAFFIC: 0x01,
+  FRESH: 0x02,
+  STALE: 0x04,
+  MORE_IDS: 0x08,
+};
+
+/**
+ * 构造被动诊断启停帧(负载 1 字节总线掩码:bit0=CAN1 bit1=CAN2,0=停止)
+ * @param {number} mask 0..3
+ */
+export function buildCanDiagSet(mask) {
+  if (!Number.isInteger(mask) || mask < 0 || mask > CAN_DIAG_BUS_MASK_MAX) {
+    throw new RangeError('can diag mask must be an integer 0..3');
+  }
+  return buildFrame(FrameType.CAN_DIAG_SET, Buffer.from([mask]));
+}
+
+/** 构造诊断快照查询帧 */
+export function buildCanDiagQuery() {
+  return buildFrame(FrameType.CAN_DIAG_QUERY, Buffer.alloc(0));
+}
+
+/**
+ * 解析 CAN 诊断报告。
+ * 负载布局:result(1) active_mask(1) bus(1) health(1) total_frames(2 LE)
+ *           last_age_ms(2 LE) id_count(1),后跟 id_count 条
+ *           {id(2 LE), count(2 LE), age_ms(2 LE)}。
+ * @param {Buffer} payload
+ */
+export function parseCanDiagReport(payload) {
+  if (!Buffer.isBuffer(payload) || payload.length < 9) return null;
+  const result = payload[0];
+  const activeMask = payload[1];
+  const bus = payload[2];
+  const health = payload[3];
+  const totalFrames = payload.readUInt16LE(4);
+  const lastAgeMs = payload.readUInt16LE(6);
+  const idCount = payload[8];
+  if ((activeMask & ~CAN_DIAG_BUS_MASK_MAX) !== 0) return null;
+  if (bus > 2) return null;
+  if (idCount > CAN_DIAG_MAX_IDS) return null;
+  if (payload.length !== 9 + idCount * 6) return null;
+  const entries = [];
+  for (let i = 0; i < idCount; i++) {
+    const off = 9 + i * 6;
+    const id = payload.readUInt16LE(off);
+    if (id > 0x7ff) return null;
+    entries.push({
+      id,
+      count: payload.readUInt16LE(off + 2),
+      ageMs: payload.readUInt16LE(off + 4),
+    });
+  }
+  return { result, activeMask, bus, health, totalFrames, lastAgeMs, idCount, entries };
 }
 
 /** 板端返回码,需与固件 MB_Result_e 一致 */

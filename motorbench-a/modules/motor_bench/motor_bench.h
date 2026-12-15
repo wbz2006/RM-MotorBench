@@ -35,7 +35,7 @@
 
 /** 固件版本号,随心跳应答上报给上位机 */
 #define MB_FW_VERSION_MAJOR 1
-#define MB_FW_VERSION_MINOR 27
+#define MB_FW_VERSION_MINOR 28
 
 /* Heartbeat flags bits 5-6 identify the compiled board; 0 means unknown. */
 #if defined(STM32F427xx)
@@ -81,6 +81,15 @@
 #define MB_CAP_SPEED_RAMP 0x10u
 /* Output-shaft degrees, shared by firmware retrigger gate and host readiness. */
 #define MB_POSITION_READY_TOLERANCE_DEG 1.0f
+/* Passive CAN diagnostics: one temporary mask filter per monitored bus; host polls
+ * every ~300 ms and a silent session auto-stops to release filters. */
+#define MB_CAN_DIAG_MAX_IDS 8u
+#define MB_CAN_DIAG_FRESH_MS 1000u
+#define MB_CAN_DIAG_TIMEOUT_MS 5000u
+#define MB_CAN_DIAG_HEALTH_TRAFFIC 0x01u
+#define MB_CAN_DIAG_HEALTH_FRESH 0x02u
+#define MB_CAN_DIAG_HEALTH_STALE 0x04u
+#define MB_CAN_DIAG_HEALTH_MORE_IDS 0x08u
 
 /** 参考值安全限幅,防止误输入打飞电机 */
 #define MB_REF_LIMIT_POS 12000.0f
@@ -111,6 +120,8 @@ typedef enum
     MB_FRAME_ALL_STOP = 0x05,     /* 全部停止(急停) */
     MB_FRAME_QUERY = 0x06,        /* 查询全部状态 */
     MB_FRAME_INVENTORY_QUERY = 0x07, /* 询问本固件登记了哪些电机(上行) */
+    MB_FRAME_CAN_DIAG_SET = 0x11,   /* bus_mask: bit0=CAN1 bit1=CAN2; 0=stop */
+    MB_FRAME_CAN_DIAG_QUERY = 0x12, /* poll current diagnostic report */
     /*
      * 动态建电机:上位机按实际电调拨码 ID 现场创建。
      *
@@ -130,6 +141,7 @@ typedef enum
     MB_FRAME_POSITION_STEP = 0x0E, /* channel, request_id(u16), delta_output_deg(float) */
     MB_FRAME_TELEMETRY = 0x81,    /* 板端遥测上报(仅板端发出) */
     MB_FRAME_INVENTORY_REPORT = 0x82, /* 电机清单应答(仅板端发出) */
+    MB_FRAME_CAN_DIAG_REPORT = 0x91,  /* passive diagnostic result/snapshot */
     MB_FRAME_MOTOR_ADD_ACK = 0x8A,   /* 建电机结果应答(仅板端发出) */
     MB_FRAME_PID_REPORT = 0x8B,      /* PID 参数应答(仅板端发出) */
     MB_FRAME_PID_SET_ACK = 0x8C,     /* PID 写入结果应答(仅板端发出) */
@@ -382,6 +394,26 @@ typedef struct
     uint8_t tail;
 } MB_InventoryFrame_s;
 
+/** 被动 CAN 诊断最近标准帧条目,6 字节: id(2) count(2) age_ms(2), 均小端 */
+typedef struct __attribute__((packed))
+{
+    uint16_t id;
+    uint16_t count;
+    uint16_t age_ms;
+} MB_CanDiagEntry_s;
+
+/** 诊断报告头,9 字节; 后跟 id_count 个 MB_CanDiagEntry_s */
+typedef struct __attribute__((packed))
+{
+    uint8_t result;
+    uint8_t active_mask;
+    uint8_t bus; /* 1=CAN1 2=CAN2; 0=stop/error acknowledgement */
+    uint8_t health;
+    uint16_t total_frames;
+    uint16_t last_age_ms;
+    uint8_t id_count;
+} MB_CanDiagReportHeader_s;
+
 #pragma pack()
 
 /* ============================================================
@@ -488,6 +520,16 @@ _Static_assert(offsetof(MB_InventoryFrame_s, type) == 1, "inv type @1");
 _Static_assert(offsetof(MB_InventoryFrame_s, len) == 2, "inv len @2");
 _Static_assert(offsetof(MB_InventoryFrame_s, count) == 3, "inv count @3");
 _Static_assert(offsetof(MB_InventoryFrame_s, items) == 4, "inv items @4");
+_Static_assert(sizeof(MB_CanDiagEntry_s) == 6, "can diag entry must be 6 bytes");
+_Static_assert(offsetof(MB_CanDiagEntry_s, count) == 2, "can diag entry count @2");
+_Static_assert(offsetof(MB_CanDiagEntry_s, age_ms) == 4, "can diag entry age @4");
+_Static_assert(sizeof(MB_CanDiagReportHeader_s) == 9, "can diag header must be 9 bytes");
+_Static_assert(offsetof(MB_CanDiagReportHeader_s, health) == 3, "can diag health @3");
+_Static_assert(offsetof(MB_CanDiagReportHeader_s, total_frames) == 4, "can diag total @4");
+_Static_assert(offsetof(MB_CanDiagReportHeader_s, last_age_ms) == 6, "can diag last age @6");
+_Static_assert(offsetof(MB_CanDiagReportHeader_s, id_count) == 8, "can diag id_count @8");
+_Static_assert(sizeof(MB_CanDiagReportHeader_s) + MB_CAN_DIAG_MAX_IDS * sizeof(MB_CanDiagEntry_s) <= MB_PAYLOAD_MAX,
+               "can diag report must fit in one USB CDC frame");
 
 _Static_assert(offsetof(MB_HeartbeatAck_s, head) == 0, "ack head @0");
 _Static_assert(offsetof(MB_HeartbeatAck_s, type) == 1, "ack type @1");

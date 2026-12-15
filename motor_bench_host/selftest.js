@@ -24,6 +24,10 @@ import {
   buildMotorAdd,
   buildMotorRemove,
   parseMotorAddAck,
+  buildCanDiagSet,
+  buildCanDiagQuery,
+  parseCanDiagReport,
+  CanDiagHealth,
   buildSetPid,
   buildPidQuery,
   buildUnbind,
@@ -3504,6 +3508,51 @@ console.log('\n== 41. ESP32-S3 Wi-Fi link and link-loss motor stop ==');
   check('link loss is detected by the host heartbeat timeout',
     /#define\s+MB_LINK_TIMEOUT_COUNT\s+150\b/.test(firmware)
     && /MotorBenchLinkLostCallback/.test(firmware));
+}
+
+console.log('\n== 42. passive CAN diagnostics protocol ==');
+{
+  check('CAN diagnostic frame types match firmware',
+    FrameType.CAN_DIAG_SET === 0x11 && FrameType.CAN_DIAG_QUERY === 0x12
+    && FrameType.CAN_DIAG_REPORT === 0x91);
+  const set3 = new FrameParser().push(buildCanDiagSet(3))[0];
+  check('diagnostic start carries a one-byte bus mask',
+    set3.type === FrameType.CAN_DIAG_SET && set3.payload.length === 1 && set3.payload[0] === 3);
+  const stop0 = new FrameParser().push(buildCanDiagSet(0))[0];
+  check('diagnostic stop is mask 0', stop0.payload[0] === 0);
+  const query = new FrameParser().push(buildCanDiagQuery())[0];
+  check('diagnostic query has empty payload',
+    query.type === FrameType.CAN_DIAG_QUERY && query.payload.length === 0);
+  for (const bad of [-1, 4, 1.5, '3']) {
+    let threw = false;
+    try { buildCanDiagSet(bad); } catch { threw = true; }
+    check(`invalid diagnostic mask ${JSON.stringify(bad)} is rejected`, threw);
+  }
+
+  const payload = Buffer.alloc(9 + 2 * 6);
+  payload[0] = MBResult.OK; payload[1] = 3; payload[2] = 2;
+  payload[3] = CanDiagHealth.TRAFFIC | CanDiagHealth.FRESH | CanDiagHealth.MORE_IDS;
+  payload.writeUInt16LE(145, 4);
+  payload.writeUInt16LE(35, 6);
+  payload[8] = 2;
+  payload.writeUInt16LE(0x205, 9); payload.writeUInt16LE(120, 11); payload.writeUInt16LE(42, 13);
+  payload.writeUInt16LE(0x201, 15); payload.writeUInt16LE(25, 17); payload.writeUInt16LE(35, 19);
+  const rep = parseCanDiagReport(payload);
+  check('diagnostic report round-trips header and entries',
+    rep && rep.result === 0 && rep.activeMask === 3 && rep.bus === 2
+    && rep.totalFrames === 145 && rep.lastAgeMs === 35 && rep.idCount === 2
+    && rep.entries[0].id === 0x205 && rep.entries[0].count === 120 && rep.entries[0].ageMs === 42
+    && rep.entries[1].id === 0x201 && rep.entries[1].count === 25 && rep.entries[1].ageMs === 35);
+  check('truncated diagnostic report is rejected', parseCanDiagReport(payload.subarray(0, -1)) === null);
+  check('wrong entry count is rejected', parseCanDiagReport(payload.subarray(0, 9)) === null);
+  const badBus = Buffer.from(payload); badBus[2] = 3;
+  check('invalid bus number is rejected', parseCanDiagReport(badBus) === null);
+  const badMask = Buffer.from(payload); badMask[1] = 4;
+  check('invalid active bus mask is rejected', parseCanDiagReport(badMask) === null);
+  const badCount = Buffer.from(payload); badCount[8] = 9;
+  check('more than eight IDs is rejected', parseCanDiagReport(badCount) === null);
+  const badId = Buffer.from(payload); badId.writeUInt16LE(0x800, 9);
+  check('extended/out-of-range ID is rejected', parseCanDiagReport(badId) === null);
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

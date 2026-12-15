@@ -109,6 +109,8 @@ static DaemonInstance *mb_link_daemon = NULL; /* 上位机链路守护 */
 static uint8_t mb_telemetry_div = 0;          /* 遥测节流计数 */
 static uint8_t mb_link_online = 0;            /* 上位机心跳是否在线(安全门闩) */
 static uint32_t mb_hb_count = 0;               /* 【诊断】累计收到的心跳帧数 */
+static uint8_t mb_can_diag_mask = 0;           /* 被动诊断开启的总线: bit0 CAN1 bit1 CAN2 */
+static uint32_t mb_can_diag_tick = 0;          /* 最近一次诊断活动时刻,用于自动止损 */
 
 /* ============================================================
  * USB 发送环形队列
@@ -384,6 +386,10 @@ static void MotorBenchHandleQueryPid(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleUnbind(uint8_t *buf, uint16_t len);
 static void MotorBenchSendAddAck(const MB_MotorAddAck_s *ack);
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len);
+static void MotorBenchHandleCanDiagSet(const uint8_t *payload, uint16_t payload_len);
+static void MotorBenchHandleCanDiagQuery(void);
+static void MotorBenchSendCanDiagFrame(uint8_t result, uint8_t bus);
+static void MotorBenchStopCanDiag(void);
 /*
  * 这两个函数定义在文件后半部分,但 MotorBenchBind / MotorBenchUnbind
  * 需要提前调用它们来清残留参考值,故在此前置声明。
@@ -406,6 +412,8 @@ void MotorBenchInit(void *handle)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    mb_can_diag_mask = 0;
+    mb_can_diag_tick = 0;
 
     if (handle)
     {
@@ -448,6 +456,8 @@ void MotorBenchInitUSB(void)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    mb_can_diag_mask = 0;
+    mb_can_diag_tick = 0;
 
     USB_Init_Config_s usb_config = {
         .tx_cbk = MotorBenchUsbTxCallback,
@@ -1625,6 +1635,7 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
          *     - HEARTBEAT          握手
          *     - QUERY              状态查询
          *     - INVENTORY_QUERY    询问电机清单
+         *     - CAN_DIAG_QUERY     读取被动 CAN 诊断快照(只读)
          *     - MOTOR_ADD          创建电机(默认停止,需再显式 enable 才会转)
          *     - MOTOR_REMOVE       移除电机(内部会先停止该电机)
          *     - MOTOR_UNBIND       解绑通道(释放 is_used,使该通道能改绑其它电机)
@@ -1642,6 +1653,7 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
             type != MB_FRAME_HEARTBEAT &&
             type != MB_FRAME_QUERY &&
             type != MB_FRAME_INVENTORY_QUERY &&
+            type != MB_FRAME_CAN_DIAG_QUERY &&
             type != MB_FRAME_MOTOR_ADD &&
             type != MB_FRAME_MOTOR_REMOVE &&
             type != MB_FRAME_MOTOR_UNBIND)
@@ -1699,6 +1711,12 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
             break;
         case MB_FRAME_INVENTORY_QUERY:
             MotorBenchSendInventory();
+            break;
+        case MB_FRAME_CAN_DIAG_SET:
+            MotorBenchHandleCanDiagSet(payload, payload_len);
+            break;
+        case MB_FRAME_CAN_DIAG_QUERY:
+            MotorBenchHandleCanDiagQuery();
             break;
         case MB_FRAME_MOTOR_ADD:
             MotorBenchHandleAdd(payload, payload_len);
@@ -1795,6 +1813,114 @@ static void MotorBenchHandleEnable(uint8_t *buf, uint16_t len)
  *       crc 与 tail 落在数组空槽上,导致上位机丢掉整帧。
  *       CRC 覆盖 type + len + body,即 buf[1] 起的 2 + body_len 个字节。
  */
+/* ---------------- 被动 CAN 诊断 ---------------- */
+
+static uint8_t MotorBenchCanDiagActiveMask(void)
+{
+    uint8_t mask = 0;
+    if (CANIsDiagnosticActive(&hcan1))
+        mask |= 0x01u;
+    if (CANIsDiagnosticActive(&hcan2))
+        mask |= 0x02u;
+    return mask;
+}
+
+static void MotorBenchStopCanDiag(void)
+{
+    CANStopDiagnostic(&hcan1);
+    CANStopDiagnostic(&hcan2);
+    mb_can_diag_mask = 0;
+    mb_can_diag_tick = 0;
+}
+
+/**
+ * @brief 发送一帧被动诊断报告(9 字节头 + 最多 8 条 6 字节条目)
+ *
+ * @param result MB_OK 或错误码;错误/停止确认帧 bus=0 时不带条目
+ * @param bus    1=CAN1, 2=CAN2; 0=停止/错误确认
+ */
+static void MotorBenchSendCanDiagFrame(uint8_t result, uint8_t bus)
+{
+    MB_CanDiagReportHeader_s hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.result = result;
+    hdr.active_mask = MotorBenchCanDiagActiveMask();
+    hdr.bus = bus;
+    hdr.last_age_ms = 0xFFFFu;
+
+    uint8_t body[9 + MB_CAN_DIAG_MAX_IDS * 6];
+    uint16_t body_len = (uint16_t)sizeof(hdr);
+    memcpy(body, &hdr, sizeof(hdr));
+
+    if (result == MB_OK && (bus == 1u || bus == 2u))
+    {
+        CAN_DiagReport rep;
+        CANGetDiagnostic(bus == 1u ? &hcan1 : &hcan2, &rep);
+        hdr.health = rep.health;
+        hdr.total_frames = rep.total_frames;
+        hdr.last_age_ms = rep.last_age_ms;
+        hdr.id_count = rep.id_count > MB_CAN_DIAG_MAX_IDS ? MB_CAN_DIAG_MAX_IDS : rep.id_count;
+        memcpy(body, &hdr, sizeof(hdr));
+        for (uint8_t i = 0; i < hdr.id_count; i++)
+        {
+            MB_CanDiagEntry_s e;
+            e.id = rep.entries[i].id;
+            e.count = rep.entries[i].count;
+            e.age_ms = rep.entries[i].age_ms;
+            memcpy(&body[body_len], &e, sizeof(e));
+            body_len = (uint16_t)(body_len + sizeof(e));
+        }
+    }
+    MotorBenchSendTypedFrame(MB_FRAME_CAN_DIAG_REPORT, body, (uint8_t)body_len);
+}
+
+static void MotorBenchHandleCanDiagSet(const uint8_t *payload, uint16_t payload_len)
+{
+    if (payload_len != 1u || payload[0] > 0x03u)
+    {
+        MotorBenchSendCanDiagFrame(MB_ERR_BAD_PARAM, 0);
+        return;
+    }
+    uint8_t want = payload[0];
+    if (!(want & 0x01u))
+        CANStopDiagnostic(&hcan1);
+    if (!(want & 0x02u))
+        CANStopDiagnostic(&hcan2);
+
+    if (want & 0x01u)
+        (void)CANStartDiagnostic(&hcan1);
+    if (want & 0x02u)
+        (void)CANStartDiagnostic(&hcan2);
+
+    mb_can_diag_mask = MotorBenchCanDiagActiveMask();
+    mb_can_diag_tick = mb_can_diag_mask ? HAL_GetTick() : 0u;
+
+    if (want == 0u)
+    {
+        MotorBenchSendCanDiagFrame(MB_OK, 0);
+        return;
+    }
+    if (want & 0x01u)
+        MotorBenchSendCanDiagFrame((mb_can_diag_mask & 0x01u) ? MB_OK : MB_ERR_NO_RESOURCE, 1u);
+    if (want & 0x02u)
+        MotorBenchSendCanDiagFrame((mb_can_diag_mask & 0x02u) ? MB_OK : MB_ERR_NO_RESOURCE, 2u);
+}
+
+static void MotorBenchHandleCanDiagQuery(void)
+{
+    mb_can_diag_mask = MotorBenchCanDiagActiveMask();
+    if (!mb_can_diag_mask)
+    {
+        MotorBenchSendCanDiagFrame(MB_OK, 0);
+        return;
+    }
+    mb_can_diag_tick = HAL_GetTick();
+    if (mb_can_diag_mask & 0x01u)
+        MotorBenchSendCanDiagFrame(MB_OK, 1u);
+    if (mb_can_diag_mask & 0x02u)
+        MotorBenchSendCanDiagFrame(MB_OK, 2u);
+}
+
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len)
 {
     uint8_t buf[MB_TYPED_FRAME_MAX];
@@ -2155,6 +2281,10 @@ static void MotorBenchSendHeartbeatAck(void)
 
 void MotorBenchTask(void)
 {
+    if (mb_can_diag_mask &&
+        (uint32_t)(HAL_GetTick() - mb_can_diag_tick) > MB_CAN_DIAG_TIMEOUT_MS)
+        MotorBenchStopCanDiag();
+
     /* Drivers latch STOP on feedback loss, even if feedback returned between
      * control and this task. Keep bindings/PID, discard the old test target. */
     for (uint8_t i = 0; i < MB_CHANNEL_MAX; i++)
@@ -2487,6 +2617,7 @@ static void MotorBenchLinkLostCallback(void *owner_id)
     (void)owner_id;
 
     MotorBenchStopAll(); /* 安全动作:每次都必须执行,不受日志开关影响 */
+    MotorBenchStopCanDiag(); /* 上位机失联时归还临时诊断过滤器 */
     mb_link_online = 0;   /* 断开即关闭门闩,恢复后需重新握手 */
 
     /*

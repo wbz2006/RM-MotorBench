@@ -102,4 +102,39 @@ uint8_t CANGetFilterUsed(CAN_HandleTypeDef *can_handle);
  */
 uint8_t CANGetFilterFree(CAN_HandleTypeDef *can_handle);
 
+/* ---------------- 被动 CAN 诊断 ----------------
+ * 诊断在对应总线临时占用一个掩码过滤器接收所有标准数据帧,停止/超时后禁用并归还
+ * filter bank。仅记录报文 ID/次数/最近时间,不改变已登记电机的接收与分发。 */
+#define CAN_DIAG_MAX_IDS 8u
+#define CAN_DIAG_FRESH_MS 1000u
+#define CAN_DIAG_HEALTH_TRAFFIC 0x01u
+#define CAN_DIAG_HEALTH_FRESH 0x02u
+#define CAN_DIAG_HEALTH_STALE 0x04u
+#define CAN_DIAG_HEALTH_MORE_IDS 0x08u
+
+typedef struct
+{
+    uint16_t id;
+    uint16_t count;
+    uint16_t age_ms;
+} CAN_DiagEntry;
+
+typedef struct
+{
+    uint8_t active;
+    uint8_t health;
+    uint16_t total_frames;
+    uint16_t last_age_ms;
+    uint8_t id_count;
+    CAN_DiagEntry entries[CAN_DIAG_MAX_IDS];
+} CAN_DiagReport;
+
+/** Start passive monitoring on one bus; returns 1 on success, 0 if no free filter bank. */
+uint8_t CANStartDiagnostic(CAN_HandleTypeDef *can_handle);
+/** Stop monitoring and disable/release the diagnostic mask filter. */
+void CANStopDiagnostic(CAN_HandleTypeDef *can_handle);
+uint8_t CANIsDiagnosticActive(CAN_HandleTypeDef *can_handle);
+/** Snapshot current bus health and recent standard IDs; ages relative to now. */
+void CANGetDiagnostic(CAN_HandleTypeDef *can_handle, CAN_DiagReport *out);
+
 #endif

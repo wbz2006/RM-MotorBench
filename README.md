@@ -167,10 +167,13 @@ npm start             # 打开 http://127.0.0.1:3000
 | ALL_STOP | `0x05` | 下行 | 全部急停 |
 | QUERY | `0x06` | 下行 | 查询状态 |
 | INVENTORY_QUERY | `0x07` | 下行 | 查询电机清单 |
+| CAN_DIAG_SET | `0x11` | 下行 | 被动 CAN 诊断启停（1 字节总线掩码，0=停止） |
+| CAN_DIAG_QUERY | `0x12` | 下行 | 查询诊断快照（只读） |
 | **MOTOR_ADD** | `0x08` | 下行 | **动态创建电机** |
 | MOTOR_REMOVE | `0x09` | 下行 | 移除电机 |
 | TELEMETRY | `0x81` | 上行 | 遥测上报 |
 | INVENTORY_REPORT | `0x82` | 上行 | 清单应答 |
+| CAN_DIAG_REPORT | `0x91` | 上行 | 总线健康、最近标准 ID/次数/时效 |
 | MOTOR_ADD_ACK | `0x8A` | 上行 | 建/拆电机结果 |
 
 闭环切换、拨弹步进等后续新增帧的完整定义见固件

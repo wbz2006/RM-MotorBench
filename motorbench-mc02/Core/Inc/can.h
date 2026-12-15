@@ -16,7 +16,9 @@ typedef struct {
 #define CAN_RX_FIFO0 FDCAN_RX_FIFO0
 #define CAN_RX_FIFO1 FDCAN_RX_FIFO1
 #define CAN_FILTERMODE_IDLIST 0u
+#define CAN_FILTERMODE_IDMASK 1u
 #define CAN_FILTERSCALE_16BIT 0u
+#define CAN_FILTERSCALE_32BIT 1u
 #define CAN_FILTER_DISABLE 0u
 #define CAN_FILTER_ENABLE 1u
 #define CAN_IT_RX_FIFO0_MSG_PENDING FDCAN_IT_RX_FIFO0_NEW_MESSAGE
@@ -31,5 +33,6 @@ uint32_t HAL_CAN_IsTxMessagePending(CAN_HandleTypeDef *handle, uint32_t mailbox)
 HAL_StatusTypeDef HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *handle, uint32_t mailbox);
 HAL_StatusTypeDef HAL_CAN_AddTxMessage(CAN_HandleTypeDef *handle, CAN_TxHeaderTypeDef *header, uint8_t *data, uint32_t *mailbox);
 HAL_StatusTypeDef HAL_CAN_GetRxMessage(CAN_HandleTypeDef *handle, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *data);
+uint32_t HAL_CAN_GetRxFifoFillLevel(CAN_HandleTypeDef *handle, uint32_t fifo);
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *handle);
 void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *handle);

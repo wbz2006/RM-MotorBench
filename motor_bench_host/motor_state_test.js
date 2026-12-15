@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { MotorKindLabel } from './protocol.js';
 import assert from 'node:assert/strict';
 import { firmwareRoot } from './firmware_test_paths.js';
-import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS } from './protocol.js';
+import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS, buildFrame, buildCanDiagSet, buildCanDiagQuery, parseCanDiagReport, CanDiagHealth, MBResult } from './protocol.js';
 
 const root = firmwareRoot;
 const supportsAutoReconnect = fs.readFileSync(path.join(root, 'bsp/can/bsp_can.h'), 'utf8').includes('CANServiceTask');
@@ -69,7 +69,9 @@ extern CAN_HandleTypeDef hcan1, hcan2;
 #define CAN_ID_STD 0
 #define CAN_RTR_DATA 0
 #define CAN_FILTERMODE_IDLIST 1
+#define CAN_FILTERMODE_IDMASK 2
 #define CAN_FILTERSCALE_16BIT 0
+#define CAN_FILTERSCALE_32BIT 1
 #define CAN_FILTER_ENABLE 1
 #define CAN_FILTER_DISABLE 0
 #define CAN_RX_FIFO0 0
@@ -83,7 +85,8 @@ uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can);
 int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *header, uint8_t *bytes, uint32_t *mailbox);
 uint32_t HAL_CAN_IsTxMessagePending(CAN_HandleTypeDef *can, uint32_t mailbox);
 int HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *can, uint32_t mailbox);
-void HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes);
+int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes);
+uint32_t HAL_CAN_GetRxFifoFillLevel(CAN_HandleTypeDef *can, uint32_t fifo);
 `,
   'arm_math.h': '#pragma once\n',
   /*
@@ -263,8 +266,34 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *header, ui
     memcpy(sent[can == &hcan2][group], bytes, 8);
     return HAL_OK;
 }
-void HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes) {
-    (void)can; (void)fifo; memset(header, 0, sizeof(*header)); memset(bytes, 0, 8);
+typedef struct { CAN_HandleTypeDef *can; uint32_t fifo; CAN_RxHeaderTypeDef header; uint8_t bytes[8]; } TestCanRx;
+static TestCanRx test_can_rx[32];
+static unsigned test_can_rx_count;
+static void test_can_rx_push(CAN_HandleTypeDef *can, uint32_t fifo, uint32_t std_id, uint32_t dlc) {
+    CHECK(test_can_rx_count < 32);
+    TestCanRx *e = &test_can_rx[test_can_rx_count++];
+    memset(e, 0, sizeof(*e));
+    e->can = can; e->fifo = fifo; e->header.StdId = std_id; e->header.IDE = CAN_ID_STD;
+    e->header.RTR = CAN_RTR_DATA; e->header.DLC = dlc;
+    for (uint32_t i = 0; i < dlc && i < 8; i++) e->bytes[i] = (uint8_t)(std_id + i);
+}
+uint32_t HAL_CAN_GetRxFifoFillLevel(CAN_HandleTypeDef *can, uint32_t fifo) {
+    uint32_t n = 0;
+    for (unsigned i = 0; i < test_can_rx_count; i++)
+        if (test_can_rx[i].can == can && test_can_rx[i].fifo == fifo) n++;
+    return n;
+}
+int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes) {
+    for (unsigned i = 0; i < test_can_rx_count; i++) {
+        if (test_can_rx[i].can != can || test_can_rx[i].fifo != fifo) continue;
+        *header = test_can_rx[i].header;
+        memcpy(bytes, test_can_rx[i].bytes, 8);
+        for (unsigned j = i + 1; j < test_can_rx_count; j++) test_can_rx[j - 1] = test_can_rx[j];
+        test_can_rx_count--;
+        return HAL_OK;
+    }
+    memset(header, 0, sizeof(*header)); memset(bytes, 0, 8);
+    return HAL_ERROR;
 }
 
 static void tick(void) { now += 2; DJIMotorControl(); }
@@ -1371,6 +1400,90 @@ static int reconnect(void) {
     return failures ? 1 : 0;
 }
 #endif
+extern void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan);
+static void inject_can_rx(CAN_HandleTypeDef *can, uint32_t id) {
+    test_can_rx_push(can, CAN_RX_FIFO0, id, 8);
+    HAL_CAN_RxFifo0MsgPendingCallback(can);
+}
+static int can_diag(void) {
+    MotorBenchInitUSB();
+    receive_hex("${buildHeartbeat().toString('hex')}");
+    usb_output_len = 0;
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+
+    /* Start passive monitoring on both buses with one mask filter each. */
+    receive_hex("${buildCanDiagSet(3).toString('hex')}");
+    CHECK(CANIsDiagnosticActive(&hcan1) && CANIsDiagnosticActive(&hcan2));
+    CHECK(CANGetFilterUsed(&hcan1) == 1 && CANGetFilterUsed(&hcan2) == 1);
+    CHECK(CANGetFilterFree(&hcan1) == 13 && CANGetFilterFree(&hcan2) == 13);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_ENABLE);
+    CHECK(hardware_filters[0].FilterMode == CAN_FILTERMODE_IDMASK);
+    CHECK(hardware_filters[0].FilterScale == CAN_FILTERSCALE_32BIT);
+    CHECK(hardware_filters[0].FilterIdHigh == 0 && hardware_filters[0].FilterIdLow == 0 &&
+          hardware_filters[0].FilterMaskIdHigh == 0 && hardware_filters[0].FilterMaskIdLow == 0);
+    CHECK(hardware_filters[14].FilterActivation == CAN_FILTER_ENABLE);
+    CHECK(hardware_filters[14].FilterMode == CAN_FILTERMODE_IDMASK);
+    print_wire("CAN_DIAG_START_WIRE");
+
+    /* Bus isolation: 0x201 only on CAN1, 0x205 only on CAN2. */
+    inject_can_rx(&hcan1, 0x201);
+    inject_can_rx(&hcan1, 0x201);
+    inject_can_rx(&hcan2, 0x205);
+    now += 120;
+    receive_hex("${buildCanDiagQuery().toString('hex')}");
+    print_wire("CAN_DIAG_QUERY_WIRE");
+
+    /* Freshness expires relative to last frame on each bus. */
+    now += 1500;
+    receive_hex("${buildCanDiagQuery().toString('hex')}");
+    print_wire("CAN_DIAG_STALE_WIRE");
+
+    /* No activity for 5s releases both temporary filter banks automatically. */
+    now += 5001;
+    MotorBenchTask();
+    usb_output_len = 0;
+    CHECK(!CANIsDiagnosticActive(&hcan1) && !CANIsDiagnosticActive(&hcan2));
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    CHECK(hardware_filters[14].FilterActivation == CAN_FILTER_DISABLE);
+    receive_hex("${buildCanDiagQuery().toString('hex')}");
+    print_wire("CAN_DIAG_TIMEOUT_WIRE");
+
+    /* Selective CAN1 monitoring leaves CAN2 untouched. */
+    receive_hex("${buildCanDiagSet(1).toString('hex')}");
+    CHECK(CANIsDiagnosticActive(&hcan1) && !CANIsDiagnosticActive(&hcan2));
+    CHECK(CANGetFilterFree(&hcan1) == 13 && CANGetFilterFree(&hcan2) == 14);
+    usb_output_len = 0;
+    inject_can_rx(&hcan2, 0x205); /* CAN2 filter absent: queued but not monitored. */
+    test_can_rx_count = 0;
+    inject_can_rx(&hcan1, 0x201);
+    now += 50;
+    receive_hex("${buildCanDiagQuery().toString('hex')}");
+    print_wire("CAN_DIAG_MASK_WIRE");
+
+    /* Explicit stop returns the filter bank. */
+    receive_hex("${buildCanDiagSet(0).toString('hex')}");
+    CHECK(!CANIsDiagnosticActive(&hcan1) && !CANIsDiagnosticActive(&hcan2));
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    print_wire("CAN_DIAG_STOP_WIRE");
+
+    /* Invalid mask is rejected without touching filters. */
+    receive_hex("${buildFrame(FrameType.CAN_DIAG_SET, Buffer.from([4])).toString('hex')}");
+    CHECK(!CANIsDiagnosticActive(&hcan1) && !CANIsDiagnosticActive(&hcan2));
+    print_wire("CAN_DIAG_BAD_WIRE");
+
+    /* Host link loss stops diagnostics and restores filters. */
+    receive_hex("${buildCanDiagSet(1).toString('hex')}");
+    CHECK(CANIsDiagnosticActive(&hcan1));
+    usb_output_len = 0;
+    for (unsigned i = 0; i < 160; i++) DaemonTask();
+    CHECK(!CANIsDiagnosticActive(&hcan1) && !CANIsDiagnosticActive(&hcan2));
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    if (!failures) puts("PASS passive CAN diagnostics: mask filters, 0x201/0x205 bus isolation, freshness/stale, auto timeout, selective mask, explicit stop, invalid mask and link-loss restore");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "uart-heartbeat")) {
         UART_HandleTypeDef uart = { .gState = HAL_UART_STATE_READY };
@@ -1415,6 +1528,7 @@ int main(int argc, char **argv) {
 #endif
 #endif
     if (argc == 2 && !strcmp(argv[1], "feeder-steps")) return feeder_steps();
+    if (argc == 2 && !strcmp(argv[1], "can-diag")) return can_diag();
     if (argc == 5 && !strcmp(argv[1], "position")) return position_control(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "rx")) return receive_add(argv[2], argv[3]);
     if (argc == 4 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "reset-split"))) {
@@ -1953,6 +2067,59 @@ int main(void) {
     assert.equal(parseLoopSetAck(Buffer.from([0, 7])), null);
     console.log(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
     console.log('PASS actual firmware heartbeat framing and parsed version, including bytewise USB input');
+  }
+  try {
+    const output = execFileSync(exe, ['can-diag'], { env, encoding: 'utf8', stdio: 'pipe' });
+    const wires = {};
+    for (const line of output.split('\n')) {
+      const m = line.match(/^(CAN_DIAG_\w+_WIRE) ([0-9a-f]+)/);
+      if (m) wires[m[1]] = new FrameParser().push(Buffer.from(m[2], 'hex'));
+    }
+    const reports = (tag) => (wires[tag] || []).filter(f => f.type === FrameType.CAN_DIAG_REPORT).map(f => {
+      const r = parseCanDiagReport(f.payload);
+      assert.ok(r, `${tag} report must parse`);
+      return r;
+    });
+    const start = reports('CAN_DIAG_START_WIRE');
+    assert.equal(start.length, 2);
+    assert.deepEqual(start.map(r => [r.result, r.activeMask, r.bus, r.idCount]),
+      [[MBResult.OK, 3, 1, 0], [MBResult.OK, 3, 2, 0]]);
+    const query = reports('CAN_DIAG_QUERY_WIRE');
+    assert.equal(query.length, 2);
+    const q1 = query.find(r => r.bus === 1), q2 = query.find(r => r.bus === 2);
+    assert.equal(q1.activeMask, 3); assert.equal(q2.activeMask, 3);
+    assert.equal(q1.totalFrames, 2); assert.equal(q1.entries.length, 1);
+    assert.equal(q1.entries[0].id, 0x201); assert.equal(q1.entries[0].count, 2);
+    assert.equal(q1.health, CanDiagHealth.TRAFFIC | CanDiagHealth.FRESH);
+    assert.equal(q2.totalFrames, 1); assert.equal(q2.entries.length, 1);
+    assert.equal(q2.entries[0].id, 0x205); assert.equal(q2.entries[0].count, 1);
+    assert.equal(q2.health, CanDiagHealth.TRAFFIC | CanDiagHealth.FRESH);
+    assert.ok(q1.entries[0].ageMs >= 120 && q2.entries[0].ageMs >= 120);
+    const stale = reports('CAN_DIAG_STALE_WIRE');
+    assert.equal(stale.length, 2);
+    for (const r of stale) {
+      assert.equal(r.health, CanDiagHealth.TRAFFIC | CanDiagHealth.STALE);
+      assert.ok(r.lastAgeMs >= 1500);
+      assert.equal(r.entries[0].ageMs >= 1500, true);
+    }
+    const timeout = reports('CAN_DIAG_TIMEOUT_WIRE');
+    assert.equal(timeout.length, 1);
+    assert.deepEqual([timeout[0].result, timeout[0].activeMask, timeout[0].bus], [MBResult.OK, 0, 0]);
+    const mask = reports('CAN_DIAG_MASK_WIRE');
+    assert.equal(mask.length, 1);
+    assert.equal(mask[0].bus, 1); assert.equal(mask[0].activeMask, 1);
+    assert.deepEqual(mask[0].entries.map(e => e.id), [0x201]);
+    assert.ok(!mask[0].entries.some(e => e.id === 0x205), 'CAN2 traffic must not leak into CAN1 report');
+    const stop = reports('CAN_DIAG_STOP_WIRE');
+    assert.equal(stop.length, 1);
+    assert.deepEqual([stop[0].result, stop[0].activeMask, stop[0].bus], [MBResult.OK, 0, 0]);
+    const bad = reports('CAN_DIAG_BAD_WIRE');
+    assert.equal(bad.length, 1);
+    assert.equal(bad[0].result, MBResult.BAD_PARAM);
+    process.stdout.write(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n') + '\n');
+  } catch (error) {
+    failed = true;
+    process.stderr.write(error.stderr?.length ? error.stderr : (error.stdout?.length ? error.stdout : error.message));
   }
   for (const scenario of ['stop', 'windup', 'binding', 'peer', 'mixed', 'logging', 'dm-stability', ...(supportsDmIntegralHold ? ['dm-zero-integral', 'dm-invalid-control'] : []), ...(supportsDmSpeedRamp ? ['dm-speed-ramp'] : []), 'lifecycle', ...(supportsAutoReconnect ? ['reconnect'] : [])]) {
     try { process.stdout.write(execFileSync(exe, [scenario], { env, stdio: 'pipe' })); }

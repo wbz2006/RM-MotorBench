@@ -75,6 +75,20 @@ int main(void) {
     filter.FilterActivation=0;
     assert(HAL_CAN_ConfigFilter(&hcan2,&filter)==HAL_OK && filters[1][0].FilterConfig==FDCAN_FILTER_DISABLE);
     assert(filters[0][0].FilterID1==0x302); // independent pools
+    CAN_FilterTypeDef mask={.FilterBank=5,.FilterMode=CAN_FILTERMODE_IDMASK,.FilterScale=CAN_FILTERSCALE_32BIT,
+        .FilterFIFOAssignment=CAN_RX_FIFO0,.FilterIdHigh=0,.FilterMaskIdHigh=0,.FilterActivation=1};
+    assert(HAL_CAN_ConfigFilter(&hcan1,&mask)==HAL_OK);
+    assert(filters[0][5].FilterType==FDCAN_FILTER_MASK && filters[0][5].FilterID1==0 && filters[0][5].FilterID2==0);
+    mask.FilterBank=14; mask.FilterIdHigh=0x123u<<5; mask.FilterMaskIdHigh=0x7ffu<<5;
+    mask.FilterFIFOAssignment=CAN_RX_FIFO1;
+    assert(HAL_CAN_ConfigFilter(&hcan2,&mask)==HAL_OK);
+    assert(filters[1][0].FilterType==FDCAN_FILTER_MASK && filters[1][0].FilterID1==0x123 && filters[1][0].FilterID2==0x7ff
+        && filters[1][0].FilterConfig==FDCAN_FILTER_TO_RXFIFO1);
+    mask.FilterActivation=0;
+    assert(HAL_CAN_ConfigFilter(&hcan2,&mask)==HAL_OK && filters[1][0].FilterConfig==FDCAN_FILTER_DISABLE);
+    fifo_count[0]=2; fifo_count[1]=1;
+    assert(HAL_CAN_GetRxFifoFillLevel(&hcan1,CAN_RX_FIFO0)==2 && HAL_CAN_GetRxFifoFillLevel(&hcan2,CAN_RX_FIFO1)==1);
+    fifo_count[0]=0; fifo_count[1]=0;
     assert(HAL_CAN_ActivateNotification(&hcan2,CAN_IT_RX_FIFO0_MSG_PENDING)==HAL_OK);
     assert(notifications[1] & FDCAN_IT_BUS_OFF);
     CAN_TxHeaderTypeDef tx={.StdId=0x200,.IDE=CAN_ID_STD,.RTR=CAN_RTR_DATA,.DLC=8};
