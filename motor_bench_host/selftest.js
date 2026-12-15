@@ -28,6 +28,7 @@ import {
   buildCanDiagQuery,
   parseCanDiagReport,
   CanDiagHealth,
+  describeCanFrameId,
   buildSetPid,
   buildPidQuery,
   buildUnbind,
@@ -3553,6 +3554,68 @@ console.log('\n== 42. passive CAN diagnostics protocol ==');
   check('more than eight IDs is rejected', parseCanDiagReport(badCount) === null);
   const badId = Buffer.from(payload); badId.writeUInt16LE(0x800, 9);
   check('extended/out-of-range ID is rejected', parseCanDiagReport(badId) === null);
+}
+
+console.log('\n== 43. CAN diagnostics presentation ==');
+{
+  const f201 = describeCanFrameId(1, 0x201, []);
+  check('0x201 is shown as frame ID with M3508/M2006 device ID 1',
+    f201.frameId === 0x201 && !f201.registered && f201.deviceId === 1
+    && /M3508 \/ M2006/.test(f201.model)
+    && /设备 ID 1/.test(f201.deviceLabel));
+  const f205 = describeCanFrameId(1, 0x205, []);
+  check('0x205 reports overlapping DJI device IDs instead of guessing',
+    f205.deviceId === null && f205.deviceIds.includes(5) && f205.deviceIds.includes(1)
+    && /GM6020/.test(f205.model) && /M3508 \/ M2006/.test(f205.model)
+    && /设备 ID 5/.test(f205.deviceLabel) && /设备 ID 1/.test(f205.deviceLabel)
+    && /重叠/.test(f205.deviceLabel));
+  const f20c = describeCanFrameId(2, 0x20c, []);
+  check('0x20C only matches GM6020 device ID 8',
+    f20c.deviceId === 8 && f20c.deviceIds.length === 1 && /GM6020/.test(f20c.model));
+  const custom = describeCanFrameId(1, 0x302, []);
+  check('unregistered non-DJI ID is not assigned a fake DJI device ID',
+    custom.deviceId === null && custom.deviceIds.length === 0 && /未登记/.test(custom.deviceLabel));
+  const inventory = [
+    { kind: MotorKind.DM, canBus: 1, motorId: 6, rxId: 0x302 },
+    { kind: MotorKind.M3508, canBus: 1, motorId: 3 },
+  ];
+  const regDm = describeCanFrameId(1, 0x302, inventory);
+  check('registered inventory takes precedence for custom RX ID',
+    regDm.registered && regDm.deviceId === 6 && /达妙 DM4310/.test(regDm.deviceLabel));
+  const regDji = describeCanFrameId(1, 0x203, inventory);
+  check('registered DJI feedback resolves to the registered model',
+    regDji.registered && regDji.deviceId === 3 && /M3508/.test(regDji.deviceLabel));
+  const otherBus = describeCanFrameId(2, 0x203, inventory);
+  check('inventory matching keeps CAN1 and CAN2 separate',
+    !otherBus.registered && /M3508 \/ M2006/.test(otherBus.model));
+  const otherCustom = describeCanFrameId(2, 0x302, inventory);
+  check('registered RX ID on CAN1 does not mark same frame on CAN2',
+    !otherCustom.registered && otherCustom.deviceId === null);
+
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('CAN diagnostics panel has bus selectors, start/stop and table',
+    /id="canDiagPanel"/.test(html) && /id="canDiagBus1"/.test(html)
+    && /id="canDiagBus2"/.test(html) && /id="canDiagStart"/.test(html)
+    && /id="canDiagStop"/.test(html) && /id="canDiagRows"/.test(html)
+    && /报文 ID/.test(html) && /设备 ID/.test(html));
+  check('panel distinguishes frame ID and device ID and marks stale rows',
+    /dataset\.frameId/.test(ui) && /describeCanFrameId/.test(ui)
+    && /dataset\.stale/.test(ui) && /已过期/.test(ui));
+  check('UI polls diagnostics and stops with mask 0 on exit',
+    /CAN_DIAG_POLL_MS\s*=\s*300/.test(ui)
+    && /type:\s*'canDiagQuery'/.test(ui)
+    && /type:\s*'canDiagSet',\s*mask:\s*0/.test(ui)
+    && /canDiagPollTimer/.test(ui));
+  check('server advertises canDiag, forwards commands and broadcasts reports',
+    /'canDiag'/.test(server)
+    && /case 'canDiagSet'/.test(server) && /case 'canDiagQuery'/.test(server)
+    && /FrameType\.CAN_DIAG_REPORT/.test(server) && /parseCanDiagReport/.test(server)
+    && /type:\s*'canDiagReport'/.test(server));
+  check('stale and error CAN rows have visible styling',
+    /\[data-stale='1'\]/.test(css) && /\[data-error='1'\]/.test(css));
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

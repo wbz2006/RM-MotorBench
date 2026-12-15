@@ -540,6 +540,69 @@ export function parseCanDiagReport(payload) {
   return { result, activeMask, bus, health, totalFrames, lastAgeMs, idCount, entries };
 }
 
+/**
+ * 把被动监听看到的 CAN 报文 ID 解释为报文 ID 与可能的设备 ID/型号。
+ *
+ * @param {number} bus       监听总线(1=CAN1,2=CAN2)
+ * @param {number} frameId   实际报文 ID(标准帧 11 位)
+ * @param {Array}  inventory 板端已登记电机清单
+ * @returns {{frameId:number, registered:boolean, deviceId:number|null,
+ *            deviceIds:number[], model:string, deviceLabel:string}}
+ *
+ * @note 先在同一总线已登记清单里精确匹配 rx_id,避免把已登记的 DM 等
+ *   自定义反馈 ID 误当成 DJI 固定段。未登记时再按 DJI 反馈段推断:
+ *     M3508/M2006 反馈 0x201..0x208 → 拨码 ID = frameId - 0x200
+ *     GM6020      反馈 0x205..0x20C → 拨码 ID = frameId - 0x204
+ *   0x205..0x208 属两者重叠段,无法只凭报文 ID 确定设备 ID/型号,必须并列提示。
+ *   不同 CAN 总线是独立 ID 空间,清单匹配严格按 bus 过滤。
+ */
+export function describeCanFrameId(bus, frameId, inventory = []) {
+  for (const m of inventory || []) {
+    if (!m || m.canBus !== bus) continue;
+    const rx = Number.isInteger(m.rxId) && m.rxId > 0 ? m.rxId : predictRxId(m.kind, m.motorId);
+    if (rx !== frameId) continue;
+    const model = MotorKindLabel[m.kind] ?? `型号 ${m.kind}`;
+    return {
+      frameId,
+      registered: true,
+      deviceId: m.motorId,
+      deviceIds: [m.motorId],
+      model,
+      deviceLabel: `设备 ID ${m.motorId}（已登记 ${model}）`,
+    };
+  }
+  const hits = [];
+  if (frameId >= 0x201 && frameId <= 0x208) {
+    hits.push({ model: '大疆 M3508 / M2006', deviceId: frameId - 0x200 });
+  }
+  if (frameId >= 0x205 && frameId <= 0x20c) {
+    hits.push({ model: '大疆 GM6020', deviceId: frameId - 0x204 });
+  }
+  if (!hits.length) {
+    return {
+      frameId,
+      registered: false,
+      deviceId: null,
+      deviceIds: [],
+      model: '未识别',
+      deviceLabel: '未登记 / 非 DJI 反馈段',
+    };
+  }
+  const deviceIds = [...new Set(hits.map((h) => h.deviceId))];
+  const model = hits.map((h) => h.model).join(' 或 ');
+  const deviceLabel = hits.length === 1
+    ? `设备 ID ${hits[0].deviceId}（${hits[0].model}）`
+    : `${hits.map((h) => `设备 ID ${h.deviceId}（${h.model}）`).join(' 或 ')}；反馈区间重叠`;
+  return {
+    frameId,
+    registered: false,
+    deviceId: deviceIds.length === 1 ? deviceIds[0] : null,
+    deviceIds,
+    model,
+    deviceLabel,
+  };
+}
+
 /** 板端返回码,需与固件 MB_Result_e 一致 */
 export const MBResult = {
   OK: 0,

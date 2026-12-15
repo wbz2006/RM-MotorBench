@@ -149,6 +149,28 @@
       </div>
     </section>
 
+    <section class="panel can-diag" id="canDiagPanel" aria-labelledby="canDiagTitle">
+      <div class="can-diag-head">
+        <div>
+          <h2 class="panel-title" id="canDiagTitle">CAN 总线监听</h2>
+          <p class="can-diag-note">被动监听标准数据帧，按报文 ID 列出推断的设备 ID 与型号；不会驱动电机。开始后每条总线临时占用一个过滤器，停止或 5 秒无轮询自动恢复，不影响已登记电机。</p>
+        </div>
+        <div class="can-diag-controls">
+          <label class="can-diag-bus"><input id="canDiagBus1" type="checkbox" checked /> CAN1</label>
+          <label class="can-diag-bus"><input id="canDiagBus2" type="checkbox" checked /> CAN2</label>
+          <button id="canDiagStart" class="primary" type="button" disabled>开始监听</button>
+          <button id="canDiagStop" class="ghost" type="button" disabled>停止</button>
+        </div>
+      </div>
+      <p id="canDiagStatus" class="hint can-diag-status" role="status" aria-live="polite">请先连接控制板。</p>
+      <div class="can-diag-table-wrap">
+        <table class="can-diag-table" aria-label="CAN 监听结果">
+          <thead><tr><th>总线</th><th>报文 ID</th><th>设备 ID / 型号</th><th>帧数</th><th>最近</th><th>状态</th></tr></thead>
+          <tbody id="canDiagRows"><tr class="can-diag-empty"><td colspan="6">尚未开始监听。</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <!--
       静态「ID 冲突提示」面板已于 2026-10-14 按用户要求移除。
 

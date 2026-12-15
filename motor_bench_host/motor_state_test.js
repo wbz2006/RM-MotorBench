@@ -1749,9 +1749,10 @@ try {
   const clickBody = ui.match(/r\('enable'\)\.onclick = \(\) => \{([\s\S]*?)\n    \};/)[1];
   const handle = server.match(/function handleCommand\(cmd\) \{[\s\S]*?\n\}/)[0];
   const writes = [];
+  const broadcasts = [];
   const context = { Buffer, Number, buildEnable, buildSetRef, buildPositionStep,
-    buildAllStop, buildUnbind,
-    writeToSerial: (buf) => writes.push(buf), broadcast: () => {} };
+    buildAllStop, buildUnbind, buildCanDiagSet, buildCanDiagQuery,
+    writeToSerial: (buf) => writes.push(buf), broadcast: (msg) => broadcasts.push(msg) };
   vm.runInNewContext(handle, context);
   context.handleCommand({type:'positionStep',channelId:0,requestId:5,delta:45,tolerance:2.25});
   const extendedStep = new FrameParser().push(writes.pop())[0];
@@ -1780,6 +1781,22 @@ try {
   assert.equal(frames.length, 1);
   assert.equal(frames[0].payload[1], 0);
   console.log('PASS browser enable forwards the displayed zero/nonzero target, confirmation and stop');
+  writes.length = 0; broadcasts.length = 0;
+  context.handleCommand({ type: 'canDiagSet', mask: 3 });
+  let diagFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(diagFrame.type, FrameType.CAN_DIAG_SET);
+  assert.deepEqual([...diagFrame.payload], [3]);
+  context.handleCommand({ type: 'canDiagQuery' });
+  diagFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(diagFrame.type, FrameType.CAN_DIAG_QUERY);
+  assert.equal(diagFrame.payload.length, 0);
+  context.handleCommand({ type: 'canDiagSet', mask: 0 });
+  diagFrame = new FrameParser().push(writes.pop())[0];
+  assert.deepEqual([diagFrame.type, diagFrame.payload[0]], [FrameType.CAN_DIAG_SET, 0]);
+  context.handleCommand({ type: 'canDiagSet', mask: 4 });
+  assert.equal(writes.length, 0, 'invalid diagnostic mask must not reach serial');
+  assert.match(broadcasts.at(-1)?.message ?? '', /掩码/);
+  console.log('PASS backend CAN diagnostic start/query/stop framing and mask validation');
   click(new Map(), 1, num, () => true, (cmd) => context.handleCommand(cmd), () => false);
   assert.equal(writes.length, 0, 'a fresh or unbound page must not enable an old board channel');
   context.handleCommand({ type: 'resetChannels' });

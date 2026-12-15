@@ -21,6 +21,9 @@ import {
   MOTOR_ID_MAX,
   LoopType,
   boardLabelFromFlags,
+  describeCanFrameId,
+  CAN_DIAG_FRESH_MS,
+  CanDiagHealth,
 } from './protocol.js';
 import { ensureChart, getChartIfExists, dropChart } from './chart.js';
 import { LoopFishbone } from './fishbone.js';
@@ -62,6 +65,7 @@ let serverSupportsReset = false;
 let serverSupportsLoop = false;
 let serverSupportsPositionStep = false;
 let serverSupportsStepTolerance = false;
+let serverSupportsCanDiag = false;
 let firmwareSupportsPositionStep = false;
 let firmwareSupportsShaftPosition = false;
 let firmwareSupportsPositionReady = false;
@@ -79,6 +83,200 @@ const boundLoopMasks = new Map();
 const pendingLoopChanges = new Map();
 const pendingPidApplies = new Map();
 const channelCalculators = new Map();
+
+/* ---------------- 被动 CAN 总线监听 ---------------- */
+const CAN_DIAG_POLL_MS = 300;
+const CAN_DIAG_START_TIMEOUT_MS = 1500;
+let canDiagActive = false;
+let canDiagPollTimer = null;
+let canDiagStartTimer = null;
+let canDiagReports = new Map();
+
+function clearCanDiagTimers() {
+  if (canDiagPollTimer) { clearInterval(canDiagPollTimer); canDiagPollTimer = null; }
+  if (canDiagStartTimer) { clearTimeout(canDiagStartTimer); canDiagStartTimer = null; }
+}
+
+function setCanDiagStatus(text, isError = false) {
+  const el = $('#canDiagStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `hint can-diag-status${isError ? ' error' : ''}`;
+}
+
+function canDiagSelectedMask() {
+  return ($('#canDiagBus1')?.checked ? 1 : 0) | ($('#canDiagBus2')?.checked ? 2 : 0);
+}
+
+function resetCanDiag(message = '请先连接控制板。', isError = false) {
+  clearCanDiagTimers();
+  canDiagActive = false;
+  canDiagReports = new Map();
+  setCanDiagStatus(message, isError);
+  renderCanDiag();
+}
+
+function formatCanDiagAge(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10000 ? 0 : 1)} s`;
+  return `${Math.round(ms)} ms`;
+}
+
+function renderCanDiag() {
+  const rows = $('#canDiagRows');
+  if (!rows) return;
+  const start = $('#canDiagStart');
+  const stop = $('#canDiagStop');
+  if (start) start.disabled = !serialConnected || !serverSupportsCanDiag || canDiagActive;
+  if (stop) stop.disabled = !canDiagActive;
+  for (const id of ['#canDiagBus1', '#canDiagBus2']) {
+    const box = $(id);
+    if (box) box.disabled = canDiagActive;
+  }
+  rows.replaceChildren();
+  if (!canDiagReports.size) {
+    const tr = document.createElement('tr');
+    tr.className = 'can-diag-empty';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = canDiagActive ? '正在等待总线诊断报告…' : '尚未开始监听。';
+    tr.appendChild(td);
+    rows.appendChild(tr);
+    return;
+  }
+  const now = Date.now();
+  for (let bus = 1; bus <= 2; bus++) {
+    const rec = canDiagReports.get(bus);
+    if (!rec) continue;
+    const report = rec.report;
+    if (report.result !== MBResult.OK) {
+      const tr = document.createElement('tr');
+      tr.dataset.bus = String(bus);
+      tr.dataset.error = '1';
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = `CAN${bus}: ${MBResultText[report.result] ?? `诊断失败（错误码 ${report.result}）`}`;
+      tr.appendChild(td);
+      rows.appendChild(tr);
+      continue;
+    }
+    if (!report.entries.length) {
+      const tr = document.createElement('tr');
+      tr.className = 'can-diag-empty';
+      tr.dataset.bus = String(bus);
+      const stale = !!(report.health & CanDiagHealth.STALE);
+      for (const text of [`CAN${bus}`, '—', '—', '0', '—', stale ? '已过期' : '暂无流量']) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      rows.appendChild(tr);
+      continue;
+    }
+    const elapsed = Math.max(0, now - rec.receivedAt);
+    for (const entry of report.entries) {
+      const desc = describeCanFrameId(bus, entry.id, inventory);
+      const liveAge = (report.health & CanDiagHealth.STALE)
+        ? Math.max(entry.ageMs, CAN_DIAG_FRESH_MS + 1)
+        : entry.ageMs + elapsed;
+      const stale = !!(report.health & CanDiagHealth.STALE) || liveAge > CAN_DIAG_FRESH_MS;
+      const frameText = `0x${entry.id.toString(16).toUpperCase().padStart(3, '0')}`;
+      const tr = document.createElement('tr');
+      tr.dataset.bus = String(bus);
+      tr.dataset.frameId = frameText;
+      if (desc.registered) tr.dataset.registered = '1';
+      if (stale) tr.dataset.stale = '1';
+      const cells = [
+        `CAN${bus}`,
+        frameText,
+        desc.deviceLabel,
+        String(entry.count),
+        formatCanDiagAge(liveAge),
+        stale ? '已过期' : '新鲜',
+      ];
+      for (const text of cells) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      rows.appendChild(tr);
+    }
+  }
+}
+
+function startCanDiag() {
+  if (!serialConnected) { setCanDiagStatus('请先连接控制板。', true); return; }
+  if (!serverSupportsCanDiag) { setCanDiagStatus('后台版本过旧 · 请重启上位机服务', true); return; }
+  const mask = canDiagSelectedMask();
+  if (!mask) { setCanDiagStatus('请至少选择一条 CAN 总线。', true); return; }
+  clearCanDiagTimers();
+  canDiagReports = new Map();
+  canDiagActive = true;
+  setCanDiagStatus('正在启动 CAN 监听…');
+  renderCanDiag();
+  send({ type: 'canDiagSet', mask });
+  canDiagStartTimer = setTimeout(() => {
+    canDiagStartTimer = null;
+    if (canDiagActive && !canDiagReports.size) {
+      clearCanDiagTimers();
+      canDiagActive = false;
+      setCanDiagStatus('控制板未响应 CAN 诊断，请确认固件已更新；过滤器未确认开启。', true);
+      renderCanDiag();
+    }
+  }, CAN_DIAG_START_TIMEOUT_MS);
+}
+
+function stopCanDiag() {
+  if (!canDiagActive) return;
+  clearCanDiagTimers();
+  canDiagActive = false;
+  canDiagReports = new Map();
+  setCanDiagStatus('正在停止 CAN 监听并恢复过滤器…');
+  send({ type: 'canDiagSet', mask: 0 });
+  renderCanDiag();
+}
+
+function handleCanDiagReport(report) {
+  clearTimeout(canDiagStartTimer);
+  canDiagStartTimer = null;
+  if (report.bus === 0) {
+    clearCanDiagTimers();
+    canDiagActive = false;
+    canDiagReports = new Map();
+    if (report.result === MBResult.OK && report.activeMask === 0) {
+      setCanDiagStatus('已停止监听，过滤器已恢复。');
+    } else {
+      setCanDiagStatus(MBResultText[report.result] ?? `诊断失败（错误码 ${report.result}）`, true);
+    }
+    renderCanDiag();
+    return;
+  }
+  canDiagReports.set(report.bus, { report, receivedAt: Date.now() });
+  if (report.result !== MBResult.OK) {
+    if (!report.activeMask) {
+      clearCanDiagTimers();
+      canDiagActive = false;
+    }
+    setCanDiagStatus(`CAN${report.bus}: ${MBResultText[report.result] ?? `诊断失败（错误码 ${report.result}）`}`, true);
+  } else if (report.activeMask === 0) {
+    clearCanDiagTimers();
+    canDiagActive = false;
+    setCanDiagStatus('板端诊断已停止，过滤器已恢复。', true);
+  } else {
+    canDiagActive = true;
+    let text = `监听中 · 总线掩码 ${report.activeMask}`;
+    if (report.health & CanDiagHealth.MORE_IDS) text += ' · ID 超过 8 个，仅显示最近条目';
+    setCanDiagStatus(text);
+    if (!canDiagPollTimer) {
+      canDiagPollTimer = setInterval(() => {
+        if (!canDiagActive) return;
+        if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'canDiagQuery' }));
+        renderCanDiag();
+      }, CAN_DIAG_POLL_MS);
+    }
+  }
+  renderCanDiag();
+}
 
 function cancelPidResume(i) {
   const pending = pendingPidApplies.get(i);
@@ -1415,6 +1613,8 @@ function bindEvents() {
     send({ type: 'connectWifi', host, port, baud: 115200 });
   };
   $('#closePort').onclick = () => send({ type: 'closeSerial' });
+  $('#canDiagStart').onclick = startCanDiag;
+  $('#canDiagStop').onclick = stopCanDiag;
   $('#rescan').onclick = () => {
     if (!channelsReady) resetTestChannels();
     send({ type: 'scanMotors' });
@@ -1528,7 +1728,10 @@ function bindEvents() {
   syncRxIdVisibility();
 
   // 页面关闭前尽量通知服务端全停(beforeunload + sendBeacon 兜底)
-  window.onbeforeunload = () => send({ type: 'stopAll' });
+  window.onbeforeunload = () => {
+    send({ type: 'stopAll' });
+    if (canDiagActive) send({ type: 'canDiagSet', mask: 0 });
+  };
 
   for (const i of channelIds()) {
     const el = ch(i);
@@ -1811,6 +2014,8 @@ ws.onclose = () => {
   serverSupportsLoop = false;
   serverSupportsPositionStep = false;
   serverSupportsStepTolerance = false;
+  serverSupportsCanDiag = false;
+  resetCanDiag('服务已断开。');
   firmwareSupportsPositionStep = false;
   firmwareSupportsShaftPosition = false;
   firmwareSupportsPositionReady = false;
@@ -1893,6 +2098,15 @@ ws.onmessage = (ev) => {
       serverSupportsLoop = msg.capabilities?.includes('setLoop') === true;
       serverSupportsPositionStep = msg.capabilities?.includes('positionStep') === true;
       serverSupportsStepTolerance = msg.capabilities?.includes('positionStepTolerance') === true;
+      serverSupportsCanDiag = msg.capabilities?.includes('canDiag') === true;
+      if (!canDiagActive) {
+        if (!serverSupportsCanDiag) {
+          setCanDiagStatus('后台版本过旧 · 请重启上位机服务', true);
+        } else if (serialConnected) {
+          setCanDiagStatus('可开始监听标准 CAN 数据帧。');
+        }
+        renderCanDiag();
+      }
       if (!serverSupportsReset) {
         channelResetError = '后台版本过旧 · 请重启上位机服务';
         showRegistryMsg(channelResetError, true);
@@ -1930,6 +2144,10 @@ ws.onmessage = (ev) => {
         setText($('#wifiStatus'), 'ESP32-S3 Wi-Fi 已断开，后台正在自动重连…');
       }
       if (sameConnection) break;
+      resetCanDiag(!msg.open
+        ? '连接已关闭，CAN 监听已清除。'
+        : serverSupportsCanDiag ? '可开始监听标准 CAN 数据帧。' : '后台版本过旧 · 请重启上位机服务',
+        msg.open && !serverSupportsCanDiag);
       inventoryReceived = false;
       $('#connectionError').hidden = true;
       $('#fwText').textContent = '';
@@ -2251,6 +2469,11 @@ ws.onmessage = (ev) => {
       break;
     }
 
+    case 'canDiagReport': {
+      if (msg.data) handleCanDiagReport(msg.data);
+      break;
+    }
+
     case 'error': {
       for (const i of pendingPidApplies.keys()) cancelPidResume(i);
       stopAllPrograms('通信出错 · 自动输出已停止', true);
@@ -2305,6 +2528,7 @@ function updateWorkspaceStatus() {
 buildChannels();
 
 renderMotorList();
+renderCanDiag();
 
 document.querySelector('[data-open-calculator]').addEventListener('click', () => {
   const first = channelIds()[0];

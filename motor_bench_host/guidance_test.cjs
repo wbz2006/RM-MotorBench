@@ -40,7 +40,17 @@ if (!process.versions.electron) {
     const send = (type, data) => broadcast({ type, data });
     let fwVersion = '1.12';
     let boardFlags = 0;
+    let activeDiagMask = 0;
+    let canDiagStale = false;
     const pulse = () => send('heartbeat', { fwVersion, boardFlags, uptimeS: 60, inventoryCount: 1 });
+    const pulseCanDiag = () => {
+      const health = canDiagStale ? 5 : 3;
+      const age = canDiagStale ? 1600 : 20;
+      send('canDiagReport', { result: 0, activeMask: 3, bus: 1, health,
+        totalFrames: 2, lastAgeMs: age, idCount: 1, entries: [{ id: 0x201, count: 2, ageMs: age }] });
+      send('canDiagReport', { result: 0, activeMask: 3, bus: 2, health,
+        totalFrames: 1, lastAgeMs: age, idCount: 1, entries: [{ id: 0x205, count: 1, ageMs: age }] });
+    };
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     const evaluate = expression => win.webContents.executeJavaScript(expression);
     const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
@@ -67,13 +77,21 @@ if (!process.versions.electron) {
     }] });
     wss.on('connection', ws => {
       connectedClients++;
-      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp'] }));
+      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp', 'canDiag'] }));
       ws.send(JSON.stringify({ type: 'serial', open: false }));
       ws.on('message', raw => {
         const command = JSON.parse(raw);
         commands.push(command);
         if (command.type === 'listPorts') ws.send(JSON.stringify({ type: 'ports', ports: [] }));
         if (autoReset && command.type === 'unbind') send('unbindAck', { channelId: command.channelId, result: 0 });
+        if (command.type === 'canDiagSet') {
+          activeDiagMask = command.mask;
+          if (activeDiagMask === 3) pulseCanDiag();
+          if (activeDiagMask === 0) send('canDiagReport', {
+            result: 0, activeMask: 0, bus: 0, health: 0, totalFrames: 0, lastAgeMs: 0xffff, idCount: 0, entries: [],
+          });
+        }
+        if (command.type === 'canDiagQuery' && activeDiagMask === 3) pulseCanDiag();
       });
     });
     try {
@@ -387,6 +405,35 @@ if (!process.versions.electron) {
       send('pidAck', { channelId: 0, loop: 2, result: 0 });
 
       assert.equal(await text('[data-role=zero]'), '归零');
+
+      assert.equal(await evaluate('document.querySelector("#canDiagStart").disabled'), false);
+      assert.equal(await evaluate('document.querySelector("#canDiagStop").disabled'), true);
+      await click('#canDiagStart');
+      await until(() => commands.some(c => c.type === 'canDiagSet' && c.mask === 3), 'CAN diagnostics start request');
+      await until(() => evaluate('document.querySelectorAll("#canDiagRows tr[data-frame-id]").length === 2'), 'CAN diagnostics table rows');
+      const canRows = await evaluate(`[...document.querySelectorAll("#canDiagRows tr[data-frame-id]")].map(r => ({
+        bus: r.dataset.bus, id: r.dataset.frameId, stale: r.dataset.stale || '', text: r.textContent,
+      }))`);
+      const row201 = canRows.find(r => r.bus === '1' && r.id === '0x201');
+      const row205 = canRows.find(r => r.bus === '2' && r.id === '0x205');
+      assert.ok(row201 && row205, '0x201 and 0x205 appear in their own bus rows');
+      assert.equal(canRows.some(r => r.bus === '1' && r.id === '0x205' || r.bus === '2' && r.id === '0x201'), false, 'CAN1/CAN2 traffic stays isolated');
+      assert.match(row201.text, /设备 ID 1/);
+      assert.match(row205.text, /设备 ID 5/);
+      assert.match(row205.text, /设备 ID 1/);
+      assert.match(row205.text, /重叠/);
+      assert.equal(row201.stale, '');
+      await until(() => commands.filter(c => c.type === 'canDiagQuery').length >= 1, 'CAN diagnostics polling');
+      canDiagStale = true;
+      await until(() => evaluate('[...document.querySelectorAll("#canDiagRows tr[data-frame-id]")].every(r => r.dataset.stale === "1")'), 'stale CAN rows');
+      assert.match(await text('#canDiagRows'), /已过期/);
+      assert.equal(await evaluate('document.querySelector("#canDiagStop").disabled'), false);
+      await click('#canDiagStop');
+      await until(() => commands.some(c => c.type === 'canDiagSet' && c.mask === 0), 'CAN diagnostics stop request');
+      await until(() => evaluate('document.querySelector("#canDiagStatus").textContent.includes("已停止")'), 'CAN diagnostics stopped acknowledgement');
+      assert.equal(await evaluate('document.querySelector("#canDiagStop").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#canDiagStart").disabled'), false);
+      assert.match(await text('#canDiagRows'), /尚未开始监听/);
       clearInterval(heartbeat);
       await until(() => evaluate('document.querySelector("#boardState").textContent.includes("等待应答")'), 'board timeout');
       assert.equal(await evaluate('document.querySelector("[data-role=enable]").disabled'), true);
