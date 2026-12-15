@@ -26,6 +26,12 @@ import {
   parseMotorAddAck,
   buildSetPid,
   buildPidQuery,
+  buildDmScanStart,
+  buildDmScanCancel,
+  parseDmScanReport,
+  DmScanState,
+  DM_SCAN_ID_MIN,
+  DM_SCAN_ID_MAX,
   buildUnbind,
   parseUnbindAck,
   parsePidReport,
@@ -3504,6 +3510,77 @@ console.log('\n== 41. ESP32-S3 Wi-Fi link and link-loss motor stop ==');
   check('link loss is detected by the host heartbeat timeout',
     /#define\s+MB_LINK_TIMEOUT_COUNT\s+150\b/.test(firmware)
     && /MotorBenchLinkLostCallback/.test(firmware));
+}
+
+console.log('\n== 42. DM discovery protocol and form fill ==');
+{
+  check('DM scan frame types match firmware',
+    FrameType.DM_SCAN_START === 0x13 && FrameType.DM_SCAN_CANCEL === 0x14
+    && FrameType.DM_SCAN_REPORT === 0x92);
+  check('DM scan range constants cover 1..15', DM_SCAN_ID_MIN === 1 && DM_SCAN_ID_MAX === 15);
+  const start = new FrameParser().push(buildDmScanStart(2, 1, 15))[0];
+  check('DM scan start carries bus and ID range',
+    start.type === FrameType.DM_SCAN_START && start.payload.length === 3
+    && start.payload[0] === 2 && start.payload[1] === 1 && start.payload[2] === 15);
+  const cancel = new FrameParser().push(buildDmScanCancel())[0];
+  check('DM scan cancel has empty payload',
+    cancel.type === FrameType.DM_SCAN_CANCEL && cancel.payload.length === 0);
+  for (const args of [[0,1,15],[3,1,15],[1,0,15],[1,1,16],[1,6,2],[1,1.5,5]]) {
+    let threw = false;
+    try { buildDmScanStart(...args); } catch { threw = true; }
+    check(`invalid DM scan request ${JSON.stringify(args)} is rejected`, threw);
+  }
+  const payload = Buffer.alloc(12);
+  payload[0] = MBResult.OK; payload[1] = DmScanState.FOUND; payload[2] = 1;
+  payload[3] = 1; payload[4] = 6; payload[5] = 6; payload[6] = 3;
+  payload.writeUInt16LE(6, 7); payload.writeUInt16LE(0x005, 9); payload[11] = 8;
+  const parsed = parseDmScanReport(payload);
+  check('DM scan report round-trips header, master and reply IDs',
+    parsed && parsed.result === 0 && parsed.state === DmScanState.FOUND
+    && parsed.bus === 1 && parsed.firstId === 1 && parsed.lastId === 6
+    && parsed.currentId === 6 && parsed.foundCount === 3
+    && parsed.masterId === 6 && parsed.replyId === 5 && parsed.dlc === 8);
+  const masterZero = Buffer.from(payload);
+  masterZero.writeUInt16LE(0, 7); masterZero.writeUInt16LE(0, 9);
+  check('Master ID 0 is valid in scan reports', parseDmScanReport(masterZero)?.masterId === 0);
+  check('truncated DM scan report is rejected', parseDmScanReport(payload.subarray(0, 11)) === null);
+  const badBus = Buffer.from(payload); badBus[2] = 3;
+  check('DM scan report rejects invalid bus', parseDmScanReport(badBus) === null);
+  const badState = Buffer.from(payload); badState[1] = 9;
+  check('DM scan report rejects invalid state', parseDmScanReport(badState) === null);
+  const badRange = Buffer.from(payload); badRange[4] = 16;
+  check('DM scan report rejects out-of-range IDs', parseDmScanReport(badRange) === null);
+  const badMaster = Buffer.from(payload); badMaster.writeUInt16LE(0x800, 7);
+  check('DM scan report rejects non-11-bit master', parseDmScanReport(badMaster) === null);
+  const badDlc = Buffer.from(payload); badDlc[11] = 5;
+  check('DM scan report rejects invalid DLC', parseDmScanReport(badDlc) === null);
+  check('BUSY result has explicit text', MBResult.BUSY === 11 && /操作忙/.test(MBResultText[MBResult.BUSY]));
+
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('add-motor form exposes DM scan range, start/cancel and results',
+    /id="dmScanFirst"/.test(html) && /id="dmScanLast"/.test(html)
+    && /id="dmScanStart"/.test(html) && /id="dmScanCancel"/.test(html)
+    && /id="dmScanStatus"/.test(html) && /id="dmScanResults"/.test(html)
+    && /型号/.test(html));
+  const fill = ui.match(/function fillDmScanResult\(found\) \{[\s\S]*?\n\}/)?.[0] || '';
+  check('scan result only fills bus/TX/Master and never changes model, sends or enables',
+    fill.includes("$('#addBus').value") && fill.includes("$('#addId').value")
+    && fill.includes("$('#addRxId').value") && !/addKind[^\n]*\.value\s*=/.test(fill)
+    && !/\bsend\(/.test(fill) && !/\.click\(/.test(fill));
+  check('DM scan UI blocks while a channel is enabled and handles cancel',
+    /telemetryByChannel\.values\(\)\]\.some\(\(t\) => t\.enabled\)/.test(ui)
+    && /type:\s*'dmScanStart'/.test(ui) && /type:\s*'dmScanCancel'/.test(ui)
+    && /dmScanResults/.test(ui));
+  check('DM scan result rows render frame/master markers and form-fill buttons',
+    /dataset\.id/.test(ui) && /dataset\.master/.test(ui)
+    && /填入表单/.test(ui) && /\.dm-scan-result/.test(css));
+  check('server advertises dmScan, forwards requests and broadcasts reports',
+    /'dmScan'/.test(server) && /case 'dmScanStart'/.test(server)
+    && /case 'dmScanCancel'/.test(server) && /FrameType\.DM_SCAN_REPORT/.test(server)
+    && /parseDmScanReport/.test(server) && /type:\s*'dmScanReport'/.test(server));
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

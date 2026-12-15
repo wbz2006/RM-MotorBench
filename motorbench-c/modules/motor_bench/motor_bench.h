@@ -35,7 +35,7 @@
 
 /** 固件版本号,随心跳应答上报给上位机 */
 #define MB_FW_VERSION_MAJOR 1
-#define MB_FW_VERSION_MINOR 27
+#define MB_FW_VERSION_MINOR 28
 
 /* Heartbeat flags bits 5-6 identify the compiled board; 0 means unknown. */
 #if defined(STM32F427xx)
@@ -99,7 +99,18 @@ typedef enum
     MB_ERR_POSITION_BUSY = 7,   /* Previous position target is outside ready tolerance. */
     MB_ERR_FEEDBACK_UNAVAILABLE = 8, /* Missing, offline or invalid position feedback. */
     MB_ERR_POSITION_RANGE = 9,  /* Relative target or physical position span exceeded. */
+    MB_ERR_BUSY = 11,           /* 驱动/扫描/地址变更需要空闲状态 */
 } MB_Result_e;
+
+/* 达妙主动扫描:标准设备地址范围、单步读取超时与事件状态 */
+#define MB_DM_SCAN_ID_MIN 1u
+#define MB_DM_SCAN_ID_MAX 15u
+#define MB_DM_SCAN_STEP_TIMEOUT_MS 70u
+#define MB_DM_SCAN_STATE_RUNNING 1u
+#define MB_DM_SCAN_STATE_FOUND 2u
+#define MB_DM_SCAN_STATE_DONE 3u
+#define MB_DM_SCAN_STATE_CANCELED 4u
+#define MB_DM_SCAN_STATE_ERROR 5u
 
 /** 帧类型 */
 typedef enum
@@ -126,6 +137,8 @@ typedef enum
     MB_FRAME_PID_SET = 0x0A,   /* 运行期写入单通道单环 PID 参数 */
     MB_FRAME_PID_QUERY = 0x0B, /* 请求上报单通道三套 PID 参数 */
     MB_FRAME_MOTOR_UNBIND = 0x0C, /* 解绑通道(释放 is_used,否则无法改绑) */
+    MB_FRAME_DM_SCAN_START = 0x13,  /* 主动扫描达妙 Master 寄存器 */
+    MB_FRAME_DM_SCAN_CANCEL = 0x14, /* 取消正在进行的达妙扫描 */
     MB_FRAME_LOOP_SET = 0x0D,     /* channel_id, loop_mask; stop and change bound channel */
     MB_FRAME_POSITION_STEP = 0x0E, /* channel, request_id(u16), delta_output_deg(float) */
     MB_FRAME_TELEMETRY = 0x81,    /* 板端遥测上报(仅板端发出) */
@@ -136,6 +149,7 @@ typedef enum
     MB_FRAME_UNBIND_ACK = 0x8D,      /* 解绑结果应答(仅板端发出) */
     MB_FRAME_LOOP_SET_ACK = 0x8E,    /* channel_id, requested loop_mask, result */
     MB_FRAME_POSITION_STEP_ACK = 0x8F, /* channel, request_id(u16), result, target(float) */
+    MB_FRAME_DM_SCAN_REPORT = 0x92,  /* 达妙扫描进度/结果 */
 } MB_FrameType_e;
 
 /** 支持的电机种类,与 motor_def.h / 各驱动一一对应 */
@@ -225,6 +239,33 @@ typedef struct
     uint8_t channel_id;/* 成功时该电机占用的通道号;失败时为 0xFF */
     uint8_t detail;    /* 附加信息,如该总线剩余过滤器个数 */
 } MB_MotorAddAck_s;
+
+/** 达妙主动扫描请求体,3 字节:总线 1/2 与 ID 范围 1..15 */
+typedef struct __attribute__((packed))
+{
+    uint8_t can_bus;
+    uint8_t first_id;
+    uint8_t last_id;
+} MB_DmScanStartReq_s;
+
+/**
+ * 达妙主动扫描报告体,12 字节。
+ * RUNNING: 已接受并开始扫描;FOUND: 每发现一台回一帧;
+ * DONE/CANCELED/ERROR: 结束原因与累计发现数。
+ */
+typedef struct __attribute__((packed))
+{
+    uint8_t result;      /* MB_Result_e */
+    uint8_t state;       /* MB_DM_SCAN_STATE_* */
+    uint8_t bus;         /* 1=CAN1 2=CAN2; 0=无活动扫描的取消确认 */
+    uint8_t first_id;
+    uint8_t last_id;
+    uint8_t current_id;  /* 当前探测/发现 ID */
+    uint8_t found_count;
+    uint16_t master_id;  /* FOUND 时的 Master ID(可 0) */
+    uint16_t reply_id;   /* FOUND 时实际应答帧 ID */
+    uint8_t dlc;         /* 本次探测 DLC: 4 或 8 */
+} MB_DmScanReport_s;
 
 /** 单通道遥测,21 字节 */
 typedef struct
@@ -488,6 +529,14 @@ _Static_assert(offsetof(MB_InventoryFrame_s, type) == 1, "inv type @1");
 _Static_assert(offsetof(MB_InventoryFrame_s, len) == 2, "inv len @2");
 _Static_assert(offsetof(MB_InventoryFrame_s, count) == 3, "inv count @3");
 _Static_assert(offsetof(MB_InventoryFrame_s, items) == 4, "inv items @4");
+
+_Static_assert(sizeof(MB_DmScanStartReq_s) == 3, "dm scan start req must be 3 bytes");
+_Static_assert(sizeof(MB_DmScanReport_s) == 12, "dm scan report must be 12 bytes");
+_Static_assert(offsetof(MB_DmScanReport_s, found_count) == 6, "dm scan found @6");
+_Static_assert(offsetof(MB_DmScanReport_s, master_id) == 7, "dm scan master @7");
+_Static_assert(offsetof(MB_DmScanReport_s, reply_id) == 9, "dm scan reply @9");
+_Static_assert(offsetof(MB_DmScanReport_s, dlc) == 11, "dm scan dlc @11");
+_Static_assert(sizeof(MB_DmScanReport_s) <= MB_PAYLOAD_MAX, "dm scan report fits one frame");
 
 _Static_assert(offsetof(MB_HeartbeatAck_s, head) == 0, "ack head @0");
 _Static_assert(offsetof(MB_HeartbeatAck_s, type) == 1, "ack type @1");

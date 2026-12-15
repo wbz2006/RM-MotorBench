@@ -67,7 +67,7 @@ if (!process.versions.electron) {
     }] });
     wss.on('connection', ws => {
       connectedClients++;
-      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp'] }));
+      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp', 'dmScan'] }));
       ws.send(JSON.stringify({ type: 'serial', open: false }));
       ws.on('message', raw => {
         const command = JSON.parse(raw);
@@ -387,6 +387,88 @@ if (!process.versions.electron) {
       send('pidAck', { channelId: 0, loop: 2, result: 0 });
 
       assert.equal(await text('[data-role=zero]'), '归零');
+
+      /* DM active discovery: fill form only, model manual, never auto-enable; 2/0, 6/6, no reply and cancel. */
+      await evaluate('if (document.querySelector("#addForm").hidden) document.querySelector("#openAddMotor").click()');
+      await until(() => evaluate('!document.querySelector("#dmScanStart").disabled'), 'DM scan available');
+      const nonScanBefore = commands.filter(c => c.type === 'enable' || c.type === 'addMotor').length;
+      telemetry(true, true);
+      await until(() => evaluate('document.querySelector("[data-role=enable]").classList.contains("on")'), 'enabled before scan guard');
+      await click('#dmScanStart');
+      assert.match(await text('#dmScanStatus'), /请先停止所有已使能通道/);
+      assert.equal(commands.some(c => c.type === 'dmScanStart'), false, 'enabled guard sends no scan');
+      telemetry(true, false);
+      await until(() => evaluate('!document.querySelector("[data-role=enable]").classList.contains("on")'), 'disabled before scan');
+      await evaluate(`document.querySelector("#addKind").value = "2"; document.querySelector("#addKind").dispatchEvent(new Event("change"));
+        document.querySelector("#addBus").value = "2";
+        document.querySelector("#dmScanFirst").value = "1";
+        document.querySelector("#dmScanLast").value = "15";`);
+      const scanStart = commands.length;
+      await click('#dmScanStart');
+      await until(() => commands.some(c => c.type === 'dmScanStart' && c.canBus === 2 && c.firstId === 1 && c.lastId === 15), 'DM scan start request');
+      assert.equal(commands.slice(scanStart).some(c => c.type === 'enable' || c.type === 'addMotor'), false);
+      send('dmScanReport', { result: 0, state: 1, bus: 2, firstId: 1, lastId: 15,
+        currentId: 1, foundCount: 0, masterId: 0, replyId: 0, dlc: 4 });
+      await until(() => evaluate('document.querySelector("#dmScanStatus").textContent.includes("正在扫描 CAN2")'), 'DM scan running');
+      send('dmScanReport', { result: 0, state: 2, bus: 2, firstId: 1, lastId: 15,
+        currentId: 2, foundCount: 1, masterId: 0, replyId: 0, dlc: 4 });
+      await until(() => evaluate('document.querySelectorAll(".dm-scan-result").length === 1'), 'DM scan finds id2 master0');
+      let rows = await evaluate('[...document.querySelectorAll(".dm-scan-result")].map(r => r.textContent)');
+      assert.match(rows[0], /设备 ID 0x02/);
+      assert.match(rows[0], /Master ID 0x00/);
+      assert.match(rows[0], /DLC 4/);
+      await click('.dm-scan-result button');
+      assert.equal(await evaluate('document.querySelector("#addBus").value'), '2');
+      assert.equal(await evaluate('document.querySelector("#addId").value'), '02');
+      assert.equal(await evaluate('document.querySelector("#addRxId").value'), '00');
+      assert.equal(await evaluate('document.querySelector("#addKind").value'), '2', 'scan must not change motor model');
+      assert.match(await text('#addMsg'), /手动选择/);
+      assert.equal(commands.slice(scanStart).some(c => c.type === 'enable' || c.type === 'addMotor'), false, 'fill sends no add/enable');
+      await evaluate('document.querySelector("#addKind").value = "4"; document.querySelector("#addKind").dispatchEvent(new Event("change"))');
+      assert.equal(await evaluate('document.querySelector("#addRxIdWrap").hidden'), false);
+      assert.equal(await evaluate('document.querySelector("#addRxId").value'), '00', 'explicit Master 0 value remains after manual model choice');
+      send('dmScanReport', { result: 0, state: 2, bus: 2, firstId: 1, lastId: 15,
+        currentId: 6, foundCount: 2, masterId: 6, replyId: 6, dlc: 4 });
+      await until(() => evaluate('document.querySelectorAll(".dm-scan-result").length === 2'), 'DM scan finds id6 master6');
+      rows = await evaluate('[...document.querySelectorAll(".dm-scan-result")].map(r => r.textContent)');
+      assert.match(rows[1], /设备 ID 0x06/);
+      assert.match(rows[1], /Master ID 0x06/);
+      await evaluate('document.querySelectorAll(".dm-scan-result button")[1].click()');
+      assert.equal(await evaluate('document.querySelector("#addId").value'), '06');
+      assert.equal(await evaluate('document.querySelector("#addRxId").value'), '06');
+      assert.equal(await evaluate('document.querySelector("#addKind").value'), '4');
+      send('dmScanReport', { result: 0, state: 3, bus: 2, firstId: 1, lastId: 15,
+        currentId: 15, foundCount: 2, masterId: 0, replyId: 0, dlc: 4 });
+      await until(() => evaluate('document.querySelector("#dmScanStatus").textContent.includes("扫描完成：发现 2")'), 'DM scan done');
+      assert.equal(await evaluate('document.querySelector("#dmScanCancel").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#dmScanStart").disabled'), false);
+
+      /* No response: completes with zero found. */
+      await evaluate('document.querySelector("#dmScanFirst").value = "10"; document.querySelector("#dmScanLast").value = "10"');
+      await click('#dmScanStart');
+      await until(() => commands.some(c => c.type === 'dmScanStart' && c.firstId === 10 && c.lastId === 10), 'single-id scan');
+      send('dmScanReport', { result: 0, state: 1, bus: 2, firstId: 10, lastId: 10,
+        currentId: 10, foundCount: 0, masterId: 0, replyId: 0, dlc: 4 });
+      send('dmScanReport', { result: 0, state: 3, bus: 2, firstId: 10, lastId: 10,
+        currentId: 10, foundCount: 0, masterId: 0, replyId: 0, dlc: 8 });
+      await until(() => evaluate('document.querySelector("#dmScanStatus").textContent.includes("发现 0")'), 'no-reply scan done');
+      assert.equal(await evaluate('document.querySelectorAll(".dm-scan-result").length'), 0);
+
+      /* Cancel: sends cancel and restores UI on acknowledgement. */
+      await evaluate('document.querySelector("#dmScanFirst").value = "11"; document.querySelector("#dmScanLast").value = "15"');
+      await click('#dmScanStart');
+      await until(() => commands.some(c => c.type === 'dmScanStart' && c.firstId === 11 && c.lastId === 15), 'cancel scan start');
+      send('dmScanReport', { result: 0, state: 1, bus: 2, firstId: 11, lastId: 15,
+        currentId: 11, foundCount: 0, masterId: 0, replyId: 0, dlc: 4 });
+      await click('#dmScanCancel');
+      await until(() => commands.some(c => c.type === 'dmScanCancel'), 'DM scan cancel request');
+      send('dmScanReport', { result: 0, state: 4, bus: 2, firstId: 11, lastId: 15,
+        currentId: 11, foundCount: 0, masterId: 0, replyId: 0, dlc: 4 });
+      await until(() => evaluate('document.querySelector("#dmScanStatus").textContent.includes("已取消")'), 'DM scan canceled');
+      assert.equal(await evaluate('document.querySelector("#dmScanCancel").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#dmScanStart").disabled'), false);
+      assert.equal(commands.filter(c => c.type === 'enable' || c.type === 'addMotor').length, nonScanBefore,
+        'DM scanning and form fill never enable or add motors');
       clearInterval(heartbeat);
       await until(() => evaluate('document.querySelector("#boardState").textContent.includes("等待应答")'), 'board timeout');
       assert.equal(await evaluate('document.querySelector("[data-role=enable]").disabled'), true);

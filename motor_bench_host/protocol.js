@@ -41,6 +41,8 @@ export const FrameType = {
   MOTOR_UNBIND: 0x0c,
   LOOP_SET: 0x0d,
   POSITION_STEP: 0x0e,
+  DM_SCAN_START: 0x13,
+  DM_SCAN_CANCEL: 0x14,
   TELEMETRY: 0x81,
   INVENTORY_REPORT: 0x82,
   MOTOR_ADD_ACK: 0x8a,
@@ -49,6 +51,7 @@ export const FrameType = {
   UNBIND_ACK: 0x8d,
   LOOP_SET_ACK: 0x8e,
   POSITION_STEP_ACK: 0x8f,
+  DM_SCAN_REPORT: 0x92,
 };
 
 /** 电机种类,需与固件 MB_MotorKind_e 一致 */
@@ -475,6 +478,59 @@ export function parseInventory(payload) {
   return { count, items };
 }
 
+/* ---------------- 达妙主动扫描 ---------------- */
+
+export const DM_SCAN_ID_MIN = 1;
+export const DM_SCAN_ID_MAX = 15;
+export const DmScanState = {
+  RUNNING: 1,
+  FOUND: 2,
+  DONE: 3,
+  CANCELED: 4,
+  ERROR: 5,
+};
+
+/** 构造达妙主动扫描请求(负载 3 字节:总线 1/2、起始与结束设备 ID 1..15) */
+export function buildDmScanStart(canBus, firstId = DM_SCAN_ID_MIN, lastId = DM_SCAN_ID_MAX) {
+  if (canBus !== 1 && canBus !== 2) throw new RangeError('canBus must be 1 or 2');
+  if (!Number.isInteger(firstId) || !Number.isInteger(lastId)
+      || firstId < DM_SCAN_ID_MIN || lastId > DM_SCAN_ID_MAX || firstId > lastId) {
+    throw new RangeError(`DM scan ID range must be ${DM_SCAN_ID_MIN}..${DM_SCAN_ID_MAX} with first <= last`);
+  }
+  return buildFrame(FrameType.DM_SCAN_START, Buffer.from([canBus, firstId, lastId]));
+}
+
+/** 构造取消达妙扫描请求(空负载) */
+export function buildDmScanCancel() {
+  return buildFrame(FrameType.DM_SCAN_CANCEL, Buffer.alloc(0));
+}
+
+/**
+ * 解析达妙主动扫描报告(12 字节)。
+ * 布局:result(1) state(1) bus(1) first(1) last(1) current(1) foundCount(1)
+ *       masterId(2 LE) replyId(2 LE) dlc(1)
+ */
+export function parseDmScanReport(payload) {
+  if (!Buffer.isBuffer(payload) || payload.length !== 12) return null;
+  const result = payload[0];
+  const state = payload[1];
+  const bus = payload[2];
+  const firstId = payload[3];
+  const lastId = payload[4];
+  const currentId = payload[5];
+  const foundCount = payload[6];
+  const masterId = payload.readUInt16LE(7);
+  const replyId = payload.readUInt16LE(9);
+  const dlc = payload[11];
+  if (bus > 2) return null;
+  if (!Object.values(DmScanState).includes(state)) return null;
+  if (firstId > DM_SCAN_ID_MAX || lastId > DM_SCAN_ID_MAX || currentId > DM_SCAN_ID_MAX) return null;
+  if (foundCount > DM_SCAN_ID_MAX) return null;
+  if (masterId > 0x7ff || replyId > 0x7ff) return null;
+  if (![0, 4, 8].includes(dlc)) return null;
+  return { result, state, bus, firstId, lastId, currentId, foundCount, masterId, replyId, dlc };
+}
+
 /** 板端返回码,需与固件 MB_Result_e 一致 */
 export const MBResult = {
   OK: 0,
@@ -487,6 +543,7 @@ export const MBResult = {
   POSITION_BUSY: 7,
   FEEDBACK_UNAVAILABLE: 8,
   POSITION_RANGE: 9,
+  BUSY: 11,
 };
 
 /** 返回码 → 给人看的原因(直接用于界面提示) */
@@ -503,6 +560,7 @@ export const MBResultText = {
   [MBResult.POSITION_BUSY]: '上一位置目标尚未到位（输出轴误差超过 1°），请检查位置/速度 PID 和负载',
   [MBResult.FEEDBACK_UNAVAILABLE]: '板端位置反馈离线或无效，请检查 CAN 连接与电机反馈',
   [MBResult.POSITION_RANGE]: '相对本次零点的累计目标超出范围，或超过电调实际位置量程',
+  [MBResult.BUSY]: '操作忙：请先停止使能中的电机，或等待当前扫描/地址变更完成',
 };
 
 /**
