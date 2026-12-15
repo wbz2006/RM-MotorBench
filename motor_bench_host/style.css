@@ -273,6 +273,10 @@ button.motor-remove:hover:not(:disabled) { color: var(--danger); background: var
 .dm-scan-results:empty { display: none; }
 .dm-scan-result { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); font: 11px var(--mono); color: var(--text-dim); }
 .dm-scan-result button { font-size: 11px; padding: 5px 10px; min-height: 30px; }
+.dm-address { border-color: #eab77566; }
+.dm-address-result { margin: 0; color: var(--text-dim); line-height: 1.8; }
+.dm-address-result.error { color: var(--danger); }
+.dm-address-result:empty { display: none; }
 .registry-form-actions { display: flex; flex: 1 0 100%; justify-content: flex-end; gap: 8px; }
 .registry-form-actions button { font-size: 12px; }
 .id-input { display: flex; align-items: center; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--panel-3); }

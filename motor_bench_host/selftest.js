@@ -3652,6 +3652,30 @@ console.log('\n== 43. DM temporary address change protocol and recovery UI ==');
   check('cancel before write states original ID unchanged',
     /原设备 ID 未改变/.test(describeDmAddressDetail(DmAddressDetail.CANCELED)));
 
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  const server = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('add-motor form exposes RAM-only DM address fields and buttons',
+    /id="dmAddressOld"/.test(html) && /id="dmAddressNew"/.test(html)
+    && /id="dmAddressStart"/.test(html) && /id="dmAddressCancel"/.test(html)
+    && /id="dmAddressStatus"/.test(html) && /id="dmAddressResult"/.test(html)
+    && /RAM/.test(html) && /不保存 Flash/.test(html));
+  const startFn = ui.match(/function startDmAddress\(\) \{[\s\S]*?\n\}/)?.[0] || '';
+  check('DM address UI blocks while enabled and does not auto retry or change back',
+    /telemetryByChannel\.values\(\)\]\.some\(\(t\) => t\.enabled\)/.test(startFn)
+    && /type:\s*'dmAddressSet'/.test(startFn)
+    && !/setTimeout\([^)]*startDmAddress/.test(startFn));
+  const handleFn = ui.match(/function handleDmAddressReport\(report\) \{[\s\S]*?\n\}/)?.[0] || '';
+  check('DM address report shows recovery path without sending a follow-up change',
+    handleFn.includes('describeDmAddressDetail')
+    && /未写入 Flash/.test(handleFn) && /改回/.test(handleFn)
+    && !/\bsend\(/.test(handleFn));
+  check('DM address UI sends cancel request and updates from server reports',
+    /type:\s*'dmAddressCancel'/.test(ui) && /case 'dmAddressReport'/.test(ui));
+  check('server advertises dmAddress, forwards requests and broadcasts reports',
+    /'dmAddress'/.test(server) && /case 'dmAddressSet'/.test(server)
+    && /case 'dmAddressCancel'/.test(server) && /FrameType\.DM_ADDRESS_REPORT/.test(server)
+    && /parseDmAddressReport/.test(server) && /type:\s*'dmAddressReport'/.test(server));
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);

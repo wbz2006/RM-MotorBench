@@ -24,6 +24,11 @@ import {
   DM_SCAN_ID_MIN,
   DM_SCAN_ID_MAX,
   DmScanState,
+  DM_ADDRESS_ID_MIN,
+  DM_ADDRESS_ID_MAX,
+  DmAddressState,
+  DmAddressDetail,
+  describeDmAddressDetail,
 } from './protocol.js';
 import { ensureChart, getChartIfExists, dropChart } from './chart.js';
 import { LoopFishbone } from './fishbone.js';
@@ -66,6 +71,7 @@ let serverSupportsLoop = false;
 let serverSupportsPositionStep = false;
 let serverSupportsStepTolerance = false;
 let serverSupportsDmScan = false;
+let serverSupportsDmAddress = false;
 let firmwareSupportsPositionStep = false;
 let firmwareSupportsShaftPosition = false;
 let firmwareSupportsPositionReady = false;
@@ -246,6 +252,143 @@ function handleDmScanReport(report) {
   renderDmScan();
 }
 
+/* ---------------- 达妙临时地址变更(RAM) ---------------- */
+const DM_ADDRESS_TIMEOUT_MS = 5000;
+let dmAddressActive = false;
+let dmAddressTimer = null;
+
+function clearDmAddressTimer() {
+  if (dmAddressTimer) { clearTimeout(dmAddressTimer); dmAddressTimer = null; }
+}
+
+function setDmAddressStatus(text, isError = false) {
+  const el = $('#dmAddressStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `hint dm-scan-status${isError ? ' error' : ''}`;
+}
+
+function setDmAddressResult(text, isError = false) {
+  const el = $('#dmAddressResult');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `hint dm-address-result${isError ? ' error' : ''}`;
+}
+
+function formatDmAddressId(value) {
+  return `0x${Number(value).toString(16).toUpperCase().padStart(2, '0')}`;
+}
+
+function dmAddressStageText(stage) {
+  switch (stage) {
+    case 1: return '确认原地址';
+    case 2: return '检查目标占用';
+    case 3: return '停驱确认';
+    case 4: return '写入临时地址';
+    case 5: return '读回校验';
+    default: return '处理中';
+  }
+}
+
+function renderDmAddress() {
+  const start = $('#dmAddressStart');
+  const cancel = $('#dmAddressCancel');
+  if (start) start.disabled = !serialConnected || !serverSupportsDmAddress || dmAddressActive;
+  if (cancel) cancel.disabled = !dmAddressActive;
+  for (const id of ['#dmAddressOld', '#dmAddressNew']) {
+    const input = $(id);
+    if (input) input.disabled = dmAddressActive;
+  }
+}
+
+function resetDmAddress(message = '连接控制板后可在空闲时修改临时 ID。', isError = false) {
+  clearDmAddressTimer();
+  dmAddressActive = false;
+  setDmAddressStatus(message, isError);
+  setDmAddressResult('');
+  renderDmAddress();
+}
+
+function startDmAddress() {
+  if (!serialConnected) { setDmAddressStatus('请先连接控制板。', true); return; }
+  if (!serverSupportsDmAddress) { setDmAddressStatus('后台版本过旧 · 请重启上位机服务', true); return; }
+  if (dmAddressActive) return;
+  if ([...telemetryByChannel.values()].some((t) => t.enabled)) {
+    setDmAddressStatus('请先停止所有已使能通道，再修改达妙临时地址。', true);
+    return;
+  }
+  const bus = Number($('#addBus').value);
+  const oldId = Number($('#dmAddressOld').value);
+  const newId = Number($('#dmAddressNew').value);
+  if ((bus !== 1 && bus !== 2) ||
+      !Number.isInteger(oldId) || !Number.isInteger(newId) ||
+      oldId < DM_ADDRESS_ID_MIN || oldId > DM_ADDRESS_ID_MAX ||
+      newId < DM_ADDRESS_ID_MIN || newId > DM_ADDRESS_ID_MAX || oldId === newId) {
+    setDmAddressStatus(`原 ID 与新 ID 需为 ${DM_ADDRESS_ID_MIN}~${DM_ADDRESS_ID_MAX} 的不同整数。`, true);
+    return;
+  }
+  clearDmAddressTimer();
+  dmAddressActive = true;
+  setDmAddressResult('');
+  setDmAddressStatus(`正在修改 CAN${bus} ID ${formatDmAddressId(oldId)} → ${formatDmAddressId(newId)}（确认原地址…）`);
+  renderDmAddress();
+  send({ type: 'dmAddressSet', canBus: bus, oldId, newId });
+  dmAddressTimer = setTimeout(() => {
+    dmAddressTimer = null;
+    if (!dmAddressActive) return;
+    dmAddressActive = false;
+    setDmAddressStatus('控制板未响应达妙地址变更，请确认固件为 1.29 或更新后重试；实际 ID 未知时请先重新扫描确认。', true);
+    renderDmAddress();
+  }, DM_ADDRESS_TIMEOUT_MS);
+}
+
+function cancelDmAddress() {
+  if (!dmAddressActive) return;
+  send({ type: 'dmAddressCancel' });
+  setDmAddressStatus('正在取消地址变更…');
+}
+
+function handleDmAddressReport(report) {
+  if (!dmAddressActive) {
+    if (report.state === DmAddressState.CANCELED && report.bus === 0) {
+      setDmAddressStatus(report.result === MBResult.OK
+        ? '地址变更已取消。'
+        : (MBResultText[report.result] ?? `取消失败（错误码 ${report.result}）`),
+        report.result !== MBResult.OK);
+      renderDmAddress();
+    }
+    return;
+  }
+  if (report.state === DmAddressState.CHECKING) {
+    setDmAddressStatus(`正在修改 CAN${report.bus} ID ${formatDmAddressId(report.oldId)} → ${formatDmAddressId(report.newId)}（${dmAddressStageText(report.stage)}…）`);
+    return;
+  }
+  clearDmAddressTimer();
+  dmAddressActive = false;
+  if (report.state === DmAddressState.VERIFIED && report.result === MBResult.OK) {
+    const done = `校验通过：CAN${report.bus} 设备 ID ${formatDmAddressId(report.oldId)} → ${formatDmAddressId(report.newId)}，Master ID ${formatDmAddressId(report.masterId)}。仅 RAM 临时地址，未写入 Flash，断电可能恢复。如需改回，可将原 ID 填为 ${formatDmAddressId(report.newId)}、新 ID 填为 ${formatDmAddressId(report.oldId)} 后再执行。`;
+    setDmAddressStatus(done, false);
+    setDmAddressResult(done, false);
+    renderDmAddress();
+    return;
+  }
+  if (report.state === DmAddressState.CANCELED) {
+    const recovery = describeDmAddressDetail(report.detail);
+    const uncertain = report.detail === DmAddressDetail.CANCELED_VERIFY_ID;
+    const text = `${uncertain ? '已取消（校验未完成，实际 ID 未知）' : '已取消（写入前）'}：${recovery}`;
+    setDmAddressStatus(text, uncertain);
+    setDmAddressResult(text, uncertain);
+    renderDmAddress();
+    return;
+  }
+  const base = MBResultText[report.result] ?? `失败（错误码 ${report.result}）`;
+  const recovery = describeDmAddressDetail(report.detail);
+  const text = recovery ? `${base}：${recovery}` : base;
+  setDmAddressStatus(text, true);
+  setDmAddressResult(text, true);
+  renderDmAddress();
+}
+
 function cancelPidResume(i) {
   const pending = pendingPidApplies.get(i);
   if (pending) pending.resume = false;
@@ -410,6 +553,12 @@ function setAddFormOpen(open) {
       clearDmScanTimer();
       dmScanActive = false;
       renderDmScan();
+    }
+    if (dmAddressActive) {
+      send({ type: 'dmAddressCancel' });
+      clearDmAddressTimer();
+      dmAddressActive = false;
+      renderDmAddress();
     }
     $('#openAddMotor').focus();
   }
@@ -1602,6 +1751,8 @@ function bindEvents() {
   $('#cancelAddMotor').onclick = () => setAddFormOpen(false);
   $('#dmScanStart').onclick = startDmScan;
   $('#dmScanCancel').onclick = cancelDmScan;
+  $('#dmAddressStart').onclick = startDmAddress;
+  $('#dmAddressCancel').onclick = cancelDmAddress;
   $('#addForm').onkeydown = (event) => {
     if (event.key === 'Escape') setAddFormOpen(false);
     if (event.key === 'Enter' && event.target.tagName === 'INPUT') {
@@ -1704,7 +1855,10 @@ function bindEvents() {
   syncRxIdVisibility();
 
   // 页面关闭前尽量通知服务端全停(beforeunload + sendBeacon 兜底)
-  window.onbeforeunload = () => send({ type: 'stopAll' });
+  window.onbeforeunload = () => {
+    send({ type: 'stopAll' });
+    if (dmAddressActive) send({ type: 'dmAddressCancel' });
+  };
 
   for (const i of channelIds()) {
     const el = ch(i);
@@ -1988,7 +2142,9 @@ ws.onclose = () => {
   serverSupportsPositionStep = false;
   serverSupportsStepTolerance = false;
   serverSupportsDmScan = false;
+  serverSupportsDmAddress = false;
   resetDmScan('服务已断开。');
+  resetDmAddress('服务已断开。');
   firmwareSupportsPositionStep = false;
   firmwareSupportsShaftPosition = false;
   firmwareSupportsPositionReady = false;
@@ -2072,10 +2228,16 @@ ws.onmessage = (ev) => {
       serverSupportsPositionStep = msg.capabilities?.includes('positionStep') === true;
       serverSupportsStepTolerance = msg.capabilities?.includes('positionStepTolerance') === true;
       serverSupportsDmScan = msg.capabilities?.includes('dmScan') === true;
+      serverSupportsDmAddress = msg.capabilities?.includes('dmAddress') === true;
       if (!dmScanActive) {
         if (!serverSupportsDmScan) setDmScanStatus('后台版本过旧 · 请重启上位机服务', true);
         else if (serialConnected) setDmScanStatus('可扫描所选总线的达妙电机；只填表，不自动选择型号或使能。');
         renderDmScan();
+      }
+      if (!dmAddressActive) {
+        if (!serverSupportsDmAddress) setDmAddressStatus('后台版本过旧 · 请重启上位机服务', true);
+        else if (serialConnected) setDmAddressStatus('可修改所选总线的达妙临时 ID（RAM），写入后自动读回校验。');
+        renderDmAddress();
       }
       if (!serverSupportsReset) {
         channelResetError = '后台版本过旧 · 请重启上位机服务';
@@ -2118,6 +2280,10 @@ ws.onmessage = (ev) => {
         ? '连接已关闭，扫描已清除。'
         : serverSupportsDmScan ? '可扫描所选总线的达妙电机；只填表，不自动选择型号或使能。' : '后台版本过旧 · 请重启上位机服务',
         msg.open && !serverSupportsDmScan);
+      resetDmAddress(!msg.open
+        ? '连接已关闭，地址变更已清除。'
+        : serverSupportsDmAddress ? '可修改所选总线的达妙临时 ID（RAM），写入后自动读回校验。' : '后台版本过旧 · 请重启上位机服务',
+        msg.open && !serverSupportsDmAddress);
       inventoryReceived = false;
       $('#connectionError').hidden = true;
       $('#fwText').textContent = '';
@@ -2444,12 +2610,23 @@ ws.onmessage = (ev) => {
       break;
     }
 
+    case 'dmAddressReport': {
+      if (msg.data) handleDmAddressReport(msg.data);
+      break;
+    }
+
     case 'error': {
       if (dmScanActive) {
         clearDmScanTimer();
         dmScanActive = false;
         setDmScanStatus(msg.message, true);
         renderDmScan();
+      }
+      if (dmAddressActive) {
+        clearDmAddressTimer();
+        dmAddressActive = false;
+        setDmAddressStatus(msg.message, true);
+        renderDmAddress();
       }
       for (const i of pendingPidApplies.keys()) cancelPidResume(i);
       stopAllPrograms('通信出错 · 自动输出已停止', true);
@@ -2505,6 +2682,7 @@ buildChannels();
 
 renderMotorList();
 renderDmScan();
+renderDmAddress();
 
 document.querySelector('[data-open-calculator]').addEventListener('click', () => {
   const first = channelIds()[0];

@@ -1979,6 +1979,7 @@ try {
   const broadcasts = [];
   const context = { Buffer, Number, buildEnable, buildSetRef, buildPositionStep,
     buildAllStop, buildUnbind, buildDmScanStart, buildDmScanCancel,
+    buildDmAddressSet, buildDmAddressCancel,
     writeToSerial: (buf) => writes.push(buf), broadcast: (msg) => broadcasts.push(msg) };
   vm.runInNewContext(handle, context);
   context.handleCommand({type:'positionStep',channelId:0,requestId:5,delta:45,tolerance:2.25});
@@ -2021,6 +2022,19 @@ try {
   assert.equal(writes.length, 0, 'invalid scan range must not reach serial');
   assert.match(broadcasts.at(-1)?.message ?? '', /range|范围/i);
   console.log('PASS backend DM scan start/cancel framing and range validation');
+  writes.length = 0; broadcasts.length = 0;
+  context.handleCommand({ type: 'dmAddressSet', canBus: 2, oldId: 3, newId: 9 });
+  let addressFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(addressFrame.type, FrameType.DM_ADDRESS_SET);
+  assert.deepEqual([...addressFrame.payload], [2, 3, 9]);
+  context.handleCommand({ type: 'dmAddressCancel' });
+  addressFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(addressFrame.type, FrameType.DM_ADDRESS_CANCEL);
+  assert.equal(addressFrame.payload.length, 0);
+  context.handleCommand({ type: 'dmAddressSet', canBus: 1, oldId: 5, newId: 5 });
+  assert.equal(writes.length, 0, 'equal DM address IDs must not reach serial');
+  assert.match(broadcasts.at(-1)?.message ?? '', /differ|不同|address|地址/i);
+  console.log('PASS backend DM address framing and range validation');
   click(new Map(), 1, num, () => true, (cmd) => context.handleCommand(cmd), () => false);
   assert.equal(writes.length, 0, 'a fresh or unbound page must not enable an old board channel');
   context.handleCommand({ type: 'resetChannels' });

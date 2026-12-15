@@ -67,7 +67,7 @@ if (!process.versions.electron) {
     }] });
     wss.on('connection', ws => {
       connectedClients++;
-      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp', 'dmScan'] }));
+      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp', 'dmScan', 'dmAddress'] }));
       ws.send(JSON.stringify({ type: 'serial', open: false }));
       ws.on('message', raw => {
         const command = JSON.parse(raw);
@@ -469,6 +469,85 @@ if (!process.versions.electron) {
       assert.equal(await evaluate('document.querySelector("#dmScanStart").disabled'), false);
       assert.equal(commands.filter(c => c.type === 'enable' || c.type === 'addMotor').length, nonScanBefore,
         'DM scanning and form fill never enable or add motors');
+      /* DM temporary RAM address change: enabled guard, verified 2->3, change back 3->2, failure recovery and cancel. */
+      const mutationBeforeAddr = commands.filter(c => c.type === 'enable' || c.type === 'addMotor').length;
+      await telemetry(true, true);
+      await until(() => evaluate('document.querySelector("[data-role=enable]").classList.contains("on")'), 'enabled before address guard');
+      const setsBeforeGuard = commands.filter(c => c.type === 'dmAddressSet').length;
+      await click('#dmAddressStart');
+      assert.match(await text('#dmAddressStatus'), /请先停止所有已使能通道/);
+      assert.equal(commands.filter(c => c.type === 'dmAddressSet').length, setsBeforeGuard, 'enabled guard sends no address request');
+      telemetry(true, false);
+      await until(() => evaluate('!document.querySelector("[data-role=enable]").classList.contains("on")'), 'disabled before address');
+      await evaluate(`document.querySelector("#addBus").value = "2";
+        document.querySelector("#dmAddressOld").value = "2";
+        document.querySelector("#dmAddressNew").value = "3";`);
+      await click('#dmAddressStart');
+      await until(() => commands.some(c => c.type === 'dmAddressSet' && c.canBus === 2 && c.oldId === 2 && c.newId === 3), 'DM address set 2->3');
+      assert.equal(await evaluate('document.querySelector("#dmAddressCancel").disabled'), false);
+      assert.equal(await evaluate('document.querySelector("#dmAddressOld").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#dmAddressNew").disabled'), true);
+      send('dmAddressReport', { result: 0, state: 1, detail: 0, stage: 1, bus: 2, oldId: 2, newId: 3, masterId: 0, replyId: 0 });
+      await until(() => evaluate('document.querySelector("#dmAddressStatus").textContent.includes("正在修改 CAN2")'), 'DM address checking');
+      send('dmAddressReport', { result: 0, state: 2, detail: 0, stage: 5, bus: 2, oldId: 2, newId: 3, masterId: 0, replyId: 0 });
+      await until(() => evaluate('document.querySelector("#dmAddressStatus").textContent.includes("校验通过")'), 'DM address verified');
+      let addrText = await text('#dmAddressResult');
+      assert.match(addrText, /0x02 → 0x03/);
+      assert.match(addrText, /仅 RAM/);
+      assert.match(addrText, /未写入 Flash/);
+      assert.match(addrText, /改回/);
+      assert.equal(await evaluate('document.querySelector("#dmAddressCancel").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#dmAddressStart").disabled'), false);
+      await evaluate('document.querySelector("#dmAddressOld").value = "3"; document.querySelector("#dmAddressNew").value = "2";');
+      await click('#dmAddressStart');
+      await until(() => commands.some(c => c.type === 'dmAddressSet' && c.canBus === 2 && c.oldId === 3 && c.newId === 2), 'DM address change back 3->2');
+      send('dmAddressReport', { result: 0, state: 1, detail: 0, stage: 1, bus: 2, oldId: 3, newId: 2, masterId: 0, replyId: 0 });
+      send('dmAddressReport', { result: 0, state: 2, detail: 0, stage: 5, bus: 2, oldId: 3, newId: 2, masterId: 2, replyId: 2 });
+      await until(() => evaluate('document.querySelector("#dmAddressResult").textContent.includes("0x03 → 0x02")'), 'DM address changed back');
+      assert.match(await text('#dmAddressResult'), /校验通过/);
+
+      /* Failure after write shows recovery path and does not auto resend/change back. */
+      await telemetry(true, false);
+      await evaluate('document.querySelector("#dmAddressOld").value = "4"; document.querySelector("#dmAddressNew").value = "5";');
+      const failStartCount = commands.filter(c => c.type === 'dmAddressSet').length;
+      await click('#dmAddressStart');
+      await until(() => commands.filter(c => c.type === 'dmAddressSet').length === failStartCount + 1, 'DM address start for failure');
+      send('dmAddressReport', { result: 0, state: 1, detail: 0, stage: 1, bus: 2, oldId: 4, newId: 5, masterId: 0, replyId: 0 });
+      send('dmAddressReport', { result: 12, state: 4, detail: 7, stage: 5, bus: 2, oldId: 4, newId: 5, masterId: 4, replyId: 4 });
+      await until(() => evaluate('document.querySelector("#dmAddressStatus").textContent.includes("校验失败")'), 'DM address verify failure shown');
+      addrText = await text('#dmAddressResult');
+      assert.match(addrText, /达妙临时地址变更失败/);
+      assert.match(addrText, /重新扫描/);
+      assert.match(addrText, /改回/);
+      await delay(80);
+      assert.equal(commands.filter(c => c.type === 'dmAddressSet').length, failStartCount + 1, 'failure never auto retries or changes back');
+      assert.equal(await evaluate('document.querySelector("#dmAddressStart").disabled'), false);
+      assert.equal(await evaluate('document.querySelector("#dmAddressCancel").disabled'), true);
+
+      /* Cancel during verification reports unknown actual ID and rescan advice. */
+      await evaluate('document.querySelector("#dmAddressOld").value = "5"; document.querySelector("#dmAddressNew").value = "6";');
+      await click('#dmAddressStart');
+      await until(() => commands.some(c => c.type === 'dmAddressSet' && c.oldId === 5 && c.newId === 6), 'DM address start for cancel');
+      send('dmAddressReport', { result: 0, state: 1, detail: 0, stage: 1, bus: 2, oldId: 5, newId: 6, masterId: 0, replyId: 0 });
+      await click('#dmAddressCancel');
+      await until(() => commands.some(c => c.type === 'dmAddressCancel'), 'DM address cancel request');
+      send('dmAddressReport', { result: 0, state: 3, detail: 11, stage: 5, bus: 2, oldId: 5, newId: 6, masterId: 5, replyId: 5 });
+      await until(() => evaluate('document.querySelector("#dmAddressResult").textContent.includes("实际 ID 未知")'), 'DM address canceled unknown ID');
+      addrText = await text('#dmAddressResult');
+      assert.match(addrText, /重新扫描/);
+      assert.equal(await evaluate('document.querySelector("#dmAddressCancel").disabled'), true);
+      assert.equal(await evaluate('document.querySelector("#dmAddressStart").disabled'), false);
+
+      /* Invalid equal IDs never reach the backend. */
+      await evaluate('document.querySelector("#dmAddressOld").value = "6"; document.querySelector("#dmAddressNew").value = "6";');
+      const invalidCount = commands.filter(c => c.type === 'dmAddressSet').length;
+      await click('#dmAddressStart');
+      assert.match(await text('#dmAddressStatus'), /不同整数/);
+      await delay(50);
+      assert.equal(commands.filter(c => c.type === 'dmAddressSet').length, invalidCount);
+      assert.equal(commands.filter(c => c.type === 'enable' || c.type === 'addMotor').length, mutationBeforeAddr,
+        'DM address change and recovery never enable or add motors');
+
       clearInterval(heartbeat);
       await until(() => evaluate('document.querySelector("#boardState").textContent.includes("等待应答")'), 'board timeout');
       assert.equal(await evaluate('document.querySelector("[data-role=enable]").disabled'), true);
