@@ -169,9 +169,12 @@ npm start             # 打开 http://127.0.0.1:3000
 | INVENTORY_QUERY | `0x07` | 下行 | 查询电机清单 |
 | **MOTOR_ADD** | `0x08` | 下行 | **动态创建电机** |
 | MOTOR_REMOVE | `0x09` | 下行 | 移除电机 |
+| SHAFT_RATIO_SET | `0x0F` | 下行 | 停机时配置通道轴比（转子转数/输出轴转数） |
+| SHAFT_RATIO_QUERY | `0x10` | 下行 | 查询通道当前轴比 |
 | TELEMETRY | `0x81` | 上行 | 遥测上报 |
 | INVENTORY_REPORT | `0x82` | 上行 | 清单应答 |
 | MOTOR_ADD_ACK | `0x8A` | 上行 | 建/拆电机结果 |
+| SHAFT_RATIO_ACK | `0x90` | 上行 | 轴比配置/查询结果 |
 
 闭环切换、拨弹步进等后续新增帧的完整定义见固件
 [协议头文件](motorbench-a/modules/motor_bench/motor_bench.h)与[三板功能对照](docs/FIRMWARE_PARITY.md)。

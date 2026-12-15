@@ -8,9 +8,13 @@ import vm from 'node:vm';
 import { MotorKindLabel } from './protocol.js';
 import assert from 'node:assert/strict';
 import { firmwareRoot } from './firmware_test_paths.js';
-import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS } from './protocol.js';
+import { FrameParser, FrameType, buildFrame, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, buildSetShaftRatio, buildQueryShaftRatio, parseShaftRatioAck, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS } from './protocol.js';
 
 const root = firmwareRoot;
+const badShaftRatioPayload = Buffer.alloc(5);
+badShaftRatioPayload[0] = 0;
+badShaftRatioPayload.writeFloatLE(0, 1);
+const badShaftRatioSetHex = buildFrame(FrameType.SHAFT_RATIO_SET, badShaftRatioPayload).toString('hex');
 const supportsAutoReconnect = fs.readFileSync(path.join(root, 'bsp/can/bsp_can.h'), 'utf8').includes('CANServiceTask');
 const appSource = fs.readFileSync(path.join(root, 'application/motor_bench_app/motor_bench_app.c'), 'utf8');
 const dmConfigBuilder = appSource.match(/static void BenchBuildDMConfig\([\s\S]*?\n\}/)?.[0];
@@ -834,6 +838,98 @@ static int feeder_steps(void) {
     CHECK(MotorBenchUnbind(1) == MB_OK);
     return failures ? 1 : 0;
 }
+static int shaft_ratio(void) {
+    MotorBenchInitUSB();
+    Motor_Init_Config_s config = {0};
+    BenchBuildDJIConfig(&config, M3508, &hcan1, 2);
+    DJIMotorInstance *a = DJIMotorInit(&config);
+    CHECK(MotorBenchRegisterMotor(MB_MOTOR_M3508, 1, 2, 0, ALL_THREE_LOOP, a) == MB_OK);
+    CHECK(MotorBenchBind(0, MB_MOTOR_M3508, 1, 2, ALL_THREE_LOOP) == MB_OK);
+    a->daemon->temp_count = 10;
+    memset(&config, 0, sizeof(config));
+    BenchBuildDJIConfig(&config, M2006, &hcan1, 3);
+    DJIMotorInstance *b = DJIMotorInit(&config);
+    CHECK(MotorBenchRegisterMotor(MB_MOTOR_M2006, 1, 3, 0, ALL_THREE_LOOP, b) == MB_OK);
+    CHECK(MotorBenchBind(1, MB_MOTOR_M2006, 1, 3, ALL_THREE_LOOP) == MB_OK);
+    b->daemon->temp_count = 10;
+
+    float ratio = 0.0f;
+    CHECK(MotorBenchGetShaftRatio(0, &ratio) == MB_OK && ratio == 19.0f);
+    CHECK(MotorBenchGetShaftRatio(1, &ratio) == MB_OK && ratio == 36.0f);
+    CHECK(MotorBenchGetShaftRatio(0, NULL) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchGetShaftRatio(2, &ratio) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, 0.0f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, -19.0f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, NAN) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, INFINITY) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, MB_SHAFT_RATIO_MIN * 0.5f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(0, MB_SHAFT_RATIO_MAX * 2.0f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(2, 19.0f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchSetShaftRatio(8, 19.0f) == MB_ERR_BAD_PARAM);
+    CHECK(MotorBenchGetShaftRatio(0, &ratio) == MB_OK && ratio == 19.0f);
+
+    CHECK(MotorBenchSetShaftRatio(0, 268.0f) == MB_OK);
+    CHECK(MotorBenchGetShaftRatio(0, &ratio) == MB_OK && ratio == 268.0f);
+    a->measure.total_angle = 1000.0f;
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    MB_TelemetryItem_s t;
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle) < 0.01f);
+    CHECK(MotorBenchSetShaftRatio(0, 19.0f) == MB_ERR_MOTOR_RUNNING);
+    CHECK(MotorBenchGetShaftRatio(0, &ratio) == MB_OK && ratio == 268.0f);
+    CHECK(MotorBenchSetRef(0, 90.0f) == MB_OK && ref(0) == 90.0f);
+    CHECK(fabsf(a->motor_controller.pid_ref - (1000.0f + 90.0f * 268.0f)) < 0.1f);
+    a->measure.total_angle = 1000.0f + 90.0f * 268.0f;
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle - 90.0f) < 0.01f);
+    CHECK(MotorBenchSetRef(0, 10000.0f) == MB_OK && ref(0) == 360.0f);
+    CHECK(fabsf(a->motor_controller.pid_ref - (1000.0f + 360.0f * 268.0f)) < 0.1f);
+
+    CHECK(MotorBenchSetEnable(0, 0) == MB_OK);
+    a->measure.total_angle = 1000.0f;
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    float target = 0.0f;
+    CHECK(MotorBenchPositionStep(0, 90.0f, &target) == MB_OK && target == 90.0f);
+    CHECK(fabsf(a->motor_controller.pid_ref - (1000.0f + 90.0f * 268.0f)) < 0.1f);
+    a->measure.total_angle = 1000.0f + 90.0f * 268.0f;
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle - 90.0f) < 0.01f);
+    CHECK(MotorBenchPositionStep(0, -90.0f, &target) == MB_OK && fabsf(target) < 0.001f);
+    CHECK(fabsf(a->motor_controller.pid_ref - 1000.0f) < 0.1f);
+    a->measure.total_angle = 1000.0f;
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle) < 0.01f);
+    CHECK(MotorBenchPositionStepWithTolerance(0, 90.0f, 2.25f, &target) == MB_OK && target == 90.0f);
+    CHECK(fabsf(a->position_deadband - 2.25f * 268.0f) < 0.01f);
+
+    CHECK(MotorBenchSetEnable(0, 0) == MB_OK);
+    CHECK(MotorBenchSetShaftRatio(0, 19.0f) == MB_OK);
+    CHECK(a->position_deadband == 0.0f);
+    a->measure.total_angle = 5000.0f;
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle) < 0.01f);
+    CHECK(MotorBenchSetRef(0, -90.0f) == MB_OK && ref(0) == -90.0f);
+    CHECK(fabsf(a->motor_controller.pid_ref - (5000.0f - 90.0f * 19.0f)) < 0.1f);
+    a->measure.total_angle = 5000.0f - 90.0f * 19.0f;
+    CHECK(MotorBenchGetMeasure(0, &t) == MB_OK && fabsf(t.measure_angle + 90.0f) < 0.01f);
+
+    b->measure.total_angle = 0.0f;
+    CHECK(MotorBenchSetEnable(1, 1) == MB_OK);
+    CHECK(MotorBenchSetRef(1, 30.0f) == MB_OK);
+    CHECK(fabsf(b->motor_controller.pid_ref - 30.0f * 36.0f) < 0.1f);
+    b->measure.total_angle = 30.0f * 36.0f;
+    CHECK(MotorBenchGetMeasure(1, &t) == MB_OK && fabsf(t.measure_angle - 30.0f) < 0.01f);
+
+    receive_hex("${buildHeartbeat().toString('hex')}");
+    receive_hex("${buildQueryShaftRatio(0).toString('hex')}");
+    receive_hex("${buildSetShaftRatio(0, 268).toString('hex')}");
+    CHECK(MotorBenchSetEnable(0, 0) == MB_OK);
+    receive_hex("${buildSetShaftRatio(0, 268).toString('hex')}");
+    receive_hex("${buildQueryShaftRatio(0).toString('hex')}");
+    receive_hex("${badShaftRatioSetHex}");
+    receive_hex("${buildSetShaftRatio(0, 19).toString('hex')}");
+    receive_hex("${buildQueryShaftRatio(0).toString('hex')}");
+    print_wire("SHAFT_RATIO_WIRE");
+    if (!failures) puts("PASS per-motor shaft ratio defaults 19/36, stopped configuration 268/19, invalid/running rejection, rotor PID units, 90-degree target/readback round trip and protocol ACKs");
+    return failures ? 1 : 0;
+}
+
 static int position_control(const char *speed_pid, const char *angle_pid, const char *bad_pid) {
     MotorBenchInitUSB();
     Motor_Init_Config_s config = {0};
@@ -1415,6 +1511,7 @@ int main(int argc, char **argv) {
 #endif
 #endif
     if (argc == 2 && !strcmp(argv[1], "feeder-steps")) return feeder_steps();
+    if (argc == 2 && !strcmp(argv[1], "shaft-ratio")) return shaft_ratio();
     if (argc == 5 && !strcmp(argv[1], "position")) return position_control(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "rx")) return receive_add(argv[2], argv[3]);
     if (argc == 4 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "reset-split"))) {
@@ -1862,6 +1959,25 @@ int main(void) {
     const extendedFrames = new FrameParser().push(Buffer.from(output.match(/POSITION_TOLERANCE_WIRE ([0-9a-f]+)/)[1], 'hex'));
     assert.ok(extendedFrames.some(f => f.type === FrameType.POSITION_STEP_ACK && parsePositionStepAck(f.payload).requestId === 124 && parsePositionStepAck(f.payload).target === 135));
     console.log('PASS single/double large-angle position steps, reverse, busy/offline/stopped guards, firmware ACK, 0.81 output-degree residual, repeated double shots across 1M rotor degrees, large origins, relative limit and retained manual limit');
+  }
+  {
+    const output = execFileSync(exe, ['shaft-ratio'], { env, encoding: 'utf8', stdio: 'pipe' });
+    const hex = output.match(/SHAFT_RATIO_WIRE ([0-9a-f]+)/)?.[1];
+    assert.ok(hex, 'shaft ratio scenario must capture real firmware frames');
+    const frames = new FrameParser().push(Buffer.from(hex, 'hex'));
+    const heartbeat = frames.find(f => f.type === FrameType.HEARTBEAT);
+    assert.ok(heartbeat && parseHeartbeatAck(heartbeat.payload).shaftRatioCapable, 'firmware heartbeat advertises shaft ratio capability');
+    const acks = frames.filter(f => f.type === FrameType.SHAFT_RATIO_ACK).map(f => parseShaftRatioAck(f.payload));
+    assert.deepEqual(acks, [
+      { channelId: 0, result: 0, ratio: 19 },
+      { channelId: 0, result: 10, ratio: 19 },
+      { channelId: 0, result: 0, ratio: 268 },
+      { channelId: 0, result: 0, ratio: 268 },
+      { channelId: 0, result: 1, ratio: 268 },
+      { channelId: 0, result: 0, ratio: 19 },
+      { channelId: 0, result: 0, ratio: 19 },
+    ]);
+    console.log(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
   }
   if (!process.argv.includes('--feeder-only')) {
   let failed = false;
