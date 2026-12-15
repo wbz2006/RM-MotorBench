@@ -81,7 +81,17 @@ A 板默认经 UART7 连接 ESP32-S3 桥接器。上位机连接桥接器热点 
 
 接线与烧录：STM32 PE8/UART7_TX 接 ESP32-S3 RX GPIO18，PE7/UART7_RX 接 TX GPIO17，双方共地并使用 3.3 V UART 电平。桥接器默认 UART1 为 115200、8-N-1；具体开发板 GPIO 需按原理图核实。完整步骤见 [ESP32-S3 桥接说明](../esp32s3_wifi_bridge/README.md)。
 
-C 板和 MC02 仍使用 USB CDC；USB 连接在串口列表中选择对应端口。
+C 板使用 USB CDC；MC02 默认使用 USB CDC，也可在固件 `application/robot_def.h` 切换为 USART1（PA9/PA10）串口链路，详见下文“MC02 USART1 串口链路”。USB/串口连接均在串口列表中选择对应端口后点击“连接”（固定 115200、8-N-1）。
+
+### MC02 USART1 串口链路（可选）
+
+MC02 默认经板载 USB CDC 连接；需要 USB 转串口或无线数传时，烧录启用 `MOTOR_BENCH_LINK_UART` 的 MC02 固件后：
+
+1. 接线：USB 转串口模块 RX ← MC02 PA9（USART1_TX），模块 TX → MC02 PA10（USART1_RX），双方共地（3.3 V 电平）。
+2. 在上位机串口列表选择该转串口并点击“连接”。上位机固定使用 115200 波特率、8 数据位、1 停止位、无校验；心跳应答带上 MC02 板型位，网页显示“MC02 板在线”。
+3. 协议、心跳和安全行为与 USB 相同：心跳超时约 1.5 秒固件停止全部电机并关闭门闩；重新连接/收到心跳后不会自动使能，需要重新点击使能。串口断开后上位机不会自动重连，需手动重新选择端口连接。
+
+可通过 `npm run test:mc02-uart` 验证实际 USART1 外设配置、默认 USB 链接与 UART 115200 8-N-1 选项，并通过 `npm run test:bridge` 验证串口字节流转发。
 
 ### 曲线交点读数
 
@@ -128,7 +138,7 @@ M2006、M3508 默认不计入内置减速比，本区目标、实测、误差均
 3. 在设备接入区点击「连接 Wi-Fi」。等待「ESP32-S3 Wi-Fi 已连接」和「控制板已应答」；前者表示 TCP 握手成功，后者表示 A 板固件已收到心跳。
 4. 页面同步电机清单后，按正常流程绑定、使能和测试。TCP 断开时上位机会自动重连；断链期间固件约 1.5 秒未收到心跳会停止已登记电机，恢复通信后需手动使能。
 
-需要恢复有线 USB CDC 时，在 `motorbench-a/application/robot_def.h` 中启用 `MOTOR_BENCH_LINK_USB`、关闭 `MOTOR_BENCH_LINK_UART`，重新编译烧录；USB 使用板载 Micro USB-OTG FS，Windows 端口名为 `Motor Bench CDC`。C 板和 MC02 固件仍使用 USB CDC。
+需要恢复有线 USB CDC 时，在 `motorbench-a/application/robot_def.h` 中启用 `MOTOR_BENCH_LINK_USB`、关闭 `MOTOR_BENCH_LINK_UART`，重新编译烧录；USB 使用板载 Micro USB-OTG FS，Windows 端口名为 `Motor Bench CDC`。C 板固件仍使用 USB CDC；MC02 默认 USB CDC，也可按上文切换 USART1。
 
 测试通道卡片数量与板端登记的电机数量一致：添加一颗增加一张，删除后回收多余卡片，没有电机时不显示空通道。
 删除优先移除对应电机的卡片或未使用卡片；其余卡片的绑定、目标、PID、曲线和计算器参数保持。

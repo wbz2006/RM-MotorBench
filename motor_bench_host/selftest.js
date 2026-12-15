@@ -402,6 +402,17 @@ console.log('\n== 9. writeToSerial must return boolean ==');
   check('add failure reports BAD_PARAM', /result: MBResult\.BAD_PARAM/.test(addBlock));
 }
 
+console.log('\n== 9b. serial connection profile is explicit 8-N-1 at 115200 ==');
+{
+  const src = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  const uiSrc = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  check('serial options pin 8 data bits, 1 stop bit and no parity',
+    /baudRate: baud, dataBits: 8, stopBits: 1, parity: 'none'/.test(src));
+  check('browser requests 115200 baud for serial and Wi-Fi connections',
+    /send\(\{ type: 'openSerial', path, baud: 115200 \}\)/.test(uiSrc)
+    && /send\(\{ type: 'connectWifi', host, port, baud: 115200 \}\)/.test(uiSrc));
+}
+
 console.log('\n== 10. link gate allow-list covers all read-only frame types ==');
 {
   /*
