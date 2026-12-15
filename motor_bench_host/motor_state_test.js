@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { MotorKindLabel } from './protocol.js';
 import assert from 'node:assert/strict';
 import { firmwareRoot } from './firmware_test_paths.js';
-import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS } from './protocol.js';
+import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS, buildFrame, buildDmScanStart, buildDmScanCancel, parseDmScanReport, DmScanState, MBResult } from './protocol.js';
 
 const root = firmwareRoot;
 const supportsAutoReconnect = fs.readFileSync(path.join(root, 'bsp/can/bsp_can.h'), 'utf8').includes('CANServiceTask');
@@ -69,7 +69,9 @@ extern CAN_HandleTypeDef hcan1, hcan2;
 #define CAN_ID_STD 0
 #define CAN_RTR_DATA 0
 #define CAN_FILTERMODE_IDLIST 1
+#define CAN_FILTERMODE_IDMASK 2
 #define CAN_FILTERSCALE_16BIT 0
+#define CAN_FILTERSCALE_32BIT 1
 #define CAN_FILTER_ENABLE 1
 #define CAN_FILTER_DISABLE 0
 #define CAN_RX_FIFO0 0
@@ -83,7 +85,7 @@ uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can);
 int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *header, uint8_t *bytes, uint32_t *mailbox);
 uint32_t HAL_CAN_IsTxMessagePending(CAN_HandleTypeDef *can, uint32_t mailbox);
 int HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *can, uint32_t mailbox);
-void HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes);
+int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes);
 `,
   'arm_math.h': '#pragma once\n',
   /*
@@ -231,6 +233,8 @@ static unsigned pending_tx[2], aborted_tx[2], hold_tx[2], tx_fail[2], release_af
 static unsigned mode_count[256];
 static unsigned query_count[2];
 static uint8_t last_query[2][4];
+static unsigned scan_probe_count[2], scan_last_bus, scan_last_dlc;
+static uint8_t scan_last_data[8];
 uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can) {
     unsigned bus = can == &hcan2;
     if (release_after[bus] && !--release_after[bus]) pending_tx[bus] &= ~1u;
@@ -255,16 +259,44 @@ int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *header, ui
     if (!*mailbox) return HAL_ERROR;
     if (hold_tx[bus]) pending_tx[bus] |= *mailbox;
     if (header->StdId == 0x7ff) {
-        CHECK(header->DLC == 4);
-        query_count[bus]++; memcpy(last_query[bus], bytes, 4);
+        if (bytes[2] == 0xcc) {
+            CHECK(header->DLC == 4);
+            query_count[bus]++; memcpy(last_query[bus], bytes, 4);
+        } else if (bytes[2] == 0x33 && bytes[3] == 0x07) {
+            CHECK(header->DLC == 4 || header->DLC == 8);
+            scan_probe_count[bus]++;
+            scan_last_bus = bus;
+            scan_last_dlc = header->DLC;
+            memcpy(scan_last_data, bytes, 8);
+        }
     }
     if (bytes[0] == 0xff && bytes[1] == 0xff && bytes[6] == 0xff) mode_count[bytes[7]]++;
     unsigned group = header->StdId == 0x200 ? 1 : header->StdId == 0x2ff ? 2 : 0;
     memcpy(sent[can == &hcan2][group], bytes, 8);
     return HAL_OK;
 }
-void HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes) {
-    (void)can; (void)fifo; memset(header, 0, sizeof(*header)); memset(bytes, 0, 8);
+typedef struct { CAN_HandleTypeDef *can; uint32_t fifo; CAN_RxHeaderTypeDef header; uint8_t bytes[8]; } TestCanRx;
+static TestCanRx test_can_rx[32];
+static unsigned test_can_rx_count;
+static void test_can_rx_push_data(CAN_HandleTypeDef *can, uint32_t fifo, uint32_t std_id, uint32_t dlc, const uint8_t *data) {
+    CHECK(test_can_rx_count < 32);
+    TestCanRx *e = &test_can_rx[test_can_rx_count++];
+    memset(e, 0, sizeof(*e));
+    e->can = can; e->fifo = fifo; e->header.StdId = std_id; e->header.IDE = CAN_ID_STD;
+    e->header.RTR = CAN_RTR_DATA; e->header.DLC = dlc;
+    if (data) memcpy(e->bytes, data, dlc > 8 ? 8 : dlc);
+}
+int HAL_CAN_GetRxMessage(CAN_HandleTypeDef *can, uint32_t fifo, CAN_RxHeaderTypeDef *header, uint8_t *bytes) {
+    for (unsigned i = 0; i < test_can_rx_count; i++) {
+        if (test_can_rx[i].can != can || test_can_rx[i].fifo != fifo) continue;
+        *header = test_can_rx[i].header;
+        memcpy(bytes, test_can_rx[i].bytes, 8);
+        for (unsigned j = i + 1; j < test_can_rx_count; j++) test_can_rx[j - 1] = test_can_rx[j];
+        test_can_rx_count--;
+        return HAL_OK;
+    }
+    memset(header, 0, sizeof(*header)); memset(bytes, 0, 8);
+    return HAL_ERROR;
 }
 
 static void tick(void) { now += 2; DJIMotorControl(); }
@@ -1371,6 +1403,99 @@ static int reconnect(void) {
     return failures ? 1 : 0;
 }
 #endif
+extern void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan);
+static int dm_scan(void) {
+    MotorBenchInitUSB();
+    receive_hex("${buildHeartbeat().toString('hex')}");
+    usb_output_len = 0;
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    receive_hex("${buildDmScanStart(1, 1, 6).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_ENABLE);
+    CHECK(hardware_filters[0].FilterMode == CAN_FILTERMODE_IDMASK);
+    CHECK(hardware_filters[0].FilterScale == CAN_FILTERSCALE_32BIT);
+    CHECK(scan_last_bus == 0 && scan_last_dlc == 4);
+    CHECK(scan_last_data[0] == 1 && scan_last_data[1] == 0 && scan_last_data[2] == 0x33 && scan_last_data[3] == 0x07);
+    uint8_t reply[8];
+
+    /* ID1 ignores both DLC 4 and padded DLC 8 reads. */
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_bus == 0 && scan_last_dlc == 8 && scan_last_data[0] == 1 && scan_last_data[4] == 0 && scan_last_data[7] == 0);
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_data[0] == 2 && scan_last_dlc == 4);
+
+    /* ID2 Master 0: reply frame identifier is 0x000. */
+    memset(reply, 0, sizeof(reply));
+    reply[0] = 2; reply[2] = 0x33; reply[3] = 0x07;
+    test_can_rx_push_data(&hcan1, CAN_RX_FIFO0, 0, 8, reply);
+    HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+    MotorBenchTask();
+    CHECK(scan_last_data[0] == 3 && scan_last_dlc == 4);
+
+    /* ID3 silent; ID4 answers only to padded DLC 8. */
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_data[0] == 3 && scan_last_dlc == 8);
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_data[0] == 4 && scan_last_dlc == 4);
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_data[0] == 4 && scan_last_dlc == 8);
+    memset(reply, 0, sizeof(reply));
+    reply[0] = 4; reply[2] = 0x33; reply[3] = 0x07; reply[4] = 4;
+    test_can_rx_push_data(&hcan1, CAN_RX_FIFO0, 4, 8, reply);
+    HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+    MotorBenchTask();
+    CHECK(scan_last_data[0] == 5 && scan_last_dlc == 4);
+
+    /* ID5 silent; ID6 answers with Master 6. */
+    now += 70; MotorBenchTask();
+    now += 70; MotorBenchTask();
+    CHECK(scan_last_data[0] == 6 && scan_last_dlc == 4);
+    memset(reply, 0, sizeof(reply));
+    reply[0] = 6; reply[2] = 0x33; reply[3] = 0x07; reply[4] = 6;
+    test_can_rx_push_data(&hcan1, CAN_RX_FIFO0, 6, 8, reply);
+    HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+    MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    print_wire("DM_SCAN_WIRE");
+
+    /* Selective scan, busy rejection and explicit cancellation restore filters. */
+    receive_hex("${buildDmScanStart(1, 8, 10).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    receive_hex("${buildDmScanStart(2, 1, 1).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan2) == 14);
+    receive_hex("${buildDmScanCancel().toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    receive_hex("${buildDmScanCancel().toString('hex')}");
+    print_wire("DM_SCAN_CANCEL_WIRE");
+
+    /* Invalid range is rejected without touching filters. */
+    receive_hex("${buildFrame(FrameType.DM_SCAN_START, Buffer.from([1, 0, 5])).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+    print_wire("DM_SCAN_BAD_WIRE");
+
+    /* Link loss aborts an active scan and releases its filter. */
+    receive_hex("${buildDmScanStart(2, 1, 1).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan2) == 13);
+    usb_output_len = 0;
+    for (unsigned i = 0; i < 160; i++) DaemonTask();
+    CHECK(CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[14].FilterActivation == CAN_FILTER_DISABLE);
+
+    /* Scan requires idle: an enabled channel is rejected as BUSY. */
+    receive_hex("${buildHeartbeat().toString('hex')}");
+    DJIMotorInstance *m = make_motor(0, 1, 1);
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    usb_output_len = 0;
+    receive_hex("${buildDmScanStart(1, 1, 1).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    print_wire("DM_SCAN_BUSY_WIRE");
+    CHECK(MotorBenchSetEnable(0, 0) == MB_OK);
+    if (!failures) puts("PASS DM scan: range/DLC4 fallback to padded DLC8, id2/master0 and id6/master6, timeouts, filter restore, busy and cancel");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "uart-heartbeat")) {
         UART_HandleTypeDef uart = { .gState = HAL_UART_STATE_READY };
@@ -1415,6 +1540,7 @@ int main(int argc, char **argv) {
 #endif
 #endif
     if (argc == 2 && !strcmp(argv[1], "feeder-steps")) return feeder_steps();
+    if (argc == 2 && !strcmp(argv[1], "dm-scan")) return dm_scan();
     if (argc == 5 && !strcmp(argv[1], "position")) return position_control(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "rx")) return receive_add(argv[2], argv[3]);
     if (argc == 4 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "reset-split"))) {
@@ -1953,6 +2079,50 @@ int main(void) {
     assert.equal(parseLoopSetAck(Buffer.from([0, 7])), null);
     console.log(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
     console.log('PASS actual firmware heartbeat framing and parsed version, including bytewise USB input');
+  }
+  try {
+    const output = execFileSync(exe, ['dm-scan'], { env, encoding: 'utf8', stdio: 'pipe' });
+    const wires = {};
+    for (const line of output.split('\n')) {
+      const m = line.match(/^(DM_SCAN_[A-Z_]+) ([0-9a-f]+)/);
+      if (m) wires[m[1]] = new FrameParser().push(Buffer.from(m[2], 'hex'));
+    }
+    const reports = (tag) => (wires[tag] || []).filter(f => f.type === FrameType.DM_SCAN_REPORT).map(f => {
+      const r = parseDmScanReport(f.payload);
+      assert.ok(r, `${tag} report must parse`);
+      return r;
+    });
+    const scan = reports('DM_SCAN_WIRE');
+    assert.equal(scan.length, 5, 'RUNNING + 3 FOUND + DONE');
+    assert.deepEqual(scan.map(r => [r.result, r.state, r.bus, r.firstId, r.lastId, r.currentId, r.foundCount]),
+      [
+        [0, DmScanState.RUNNING, 1, 1, 6, 1, 0],
+        [0, DmScanState.FOUND, 1, 1, 6, 2, 1],
+        [0, DmScanState.FOUND, 1, 1, 6, 4, 2],
+        [0, DmScanState.FOUND, 1, 1, 6, 6, 3],
+        [0, DmScanState.DONE, 1, 1, 6, 6, 3],
+      ]);
+    assert.deepEqual([scan[1].masterId, scan[1].replyId, scan[1].dlc], [0, 0, 4]);
+    assert.deepEqual([scan[2].masterId, scan[2].replyId, scan[2].dlc], [4, 4, 8]);
+    assert.deepEqual([scan[3].masterId, scan[3].replyId, scan[3].dlc], [6, 6, 4]);
+    const cancel = reports('DM_SCAN_CANCEL_WIRE');
+    assert.equal(cancel.length, 4);
+    assert.deepEqual([cancel[0].state, cancel[0].bus, cancel[0].firstId, cancel[0].lastId],
+      [DmScanState.RUNNING, 1, 8, 10]);
+    assert.deepEqual([cancel[1].result, cancel[1].state, cancel[1].bus], [MBResult.BUSY, DmScanState.ERROR, 2]);
+    assert.deepEqual([cancel[2].result, cancel[2].state, cancel[2].bus, cancel[2].firstId, cancel[2].lastId],
+      [MBResult.OK, DmScanState.CANCELED, 1, 8, 10]);
+    assert.deepEqual([cancel[3].result, cancel[3].state, cancel[3].bus], [MBResult.OK, DmScanState.CANCELED, 0]);
+    const bad = reports('DM_SCAN_BAD_WIRE');
+    assert.equal(bad.length, 1);
+    assert.deepEqual([bad[0].result, bad[0].state], [MBResult.BAD_PARAM, DmScanState.ERROR]);
+    const busy = reports('DM_SCAN_BUSY_WIRE');
+    assert.equal(busy.length, 1);
+    assert.deepEqual([busy[0].result, busy[0].state, busy[0].bus], [MBResult.BUSY, DmScanState.ERROR, 1]);
+    process.stdout.write(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n') + '\n');
+  } catch (error) {
+    failed = true;
+    process.stderr.write(error.stderr?.length ? error.stderr : (error.stdout?.length ? error.stdout : error.message));
   }
   for (const scenario of ['stop', 'windup', 'binding', 'peer', 'mixed', 'logging', 'dm-stability', ...(supportsDmIntegralHold ? ['dm-zero-integral', 'dm-invalid-control'] : []), ...(supportsDmSpeedRamp ? ['dm-speed-ramp'] : []), 'lifecycle', ...(supportsAutoReconnect ? ['reconnect'] : [])]) {
     try { process.stdout.write(execFileSync(exe, [scenario], { env, stdio: 'pipe' })); }

@@ -109,6 +109,23 @@ static DaemonInstance *mb_link_daemon = NULL; /* 上位机链路守护 */
 static uint8_t mb_telemetry_div = 0;          /* 遥测节流计数 */
 static uint8_t mb_link_online = 0;            /* 上位机心跳是否在线(安全门闩) */
 static uint32_t mb_hb_count = 0;               /* 【诊断】累计收到的心跳帧数 */
+typedef struct
+{
+    uint8_t active;
+    uint8_t bus;
+    uint8_t first_id;
+    uint8_t last_id;
+    uint8_t current_id;
+    uint8_t dlc;
+    uint8_t found_count;
+    uint8_t responded;
+    uint16_t found_master;
+    uint16_t found_reply;
+    uint32_t probe_start_ms;
+    CAN_HandleTypeDef *handle;
+} MotorBenchDmScanState_s;
+
+static MotorBenchDmScanState_s mb_dm_scan;     /* 达妙主动扫描状态(异步) */
 
 /* ============================================================
  * USB 发送环形队列
@@ -384,6 +401,14 @@ static void MotorBenchHandleQueryPid(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleUnbind(uint8_t *buf, uint16_t len);
 static void MotorBenchSendAddAck(const MB_MotorAddAck_s *ack);
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len);
+static void MotorBenchDmScanTask(void);
+static void MotorBenchDmScanAbort(void);
+static void MotorBenchHandleDmScanStart(const uint8_t *payload, uint16_t payload_len);
+static void MotorBenchHandleDmScanCancel(void);
+static void MotorBenchSendDmScanReport(uint8_t result, uint8_t state,
+    uint8_t bus, uint8_t first_id, uint8_t last_id, uint8_t current_id,
+    uint8_t found_count, uint16_t master_id, uint16_t reply_id, uint8_t dlc);
+static void MotorBenchDmScanFinish(uint8_t result, uint8_t state);
 /*
  * 这两个函数定义在文件后半部分,但 MotorBenchBind / MotorBenchUnbind
  * 需要提前调用它们来清残留参考值,故在此前置声明。
@@ -406,6 +431,7 @@ void MotorBenchInit(void *handle)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
 
     if (handle)
     {
@@ -448,6 +474,7 @@ void MotorBenchInitUSB(void)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
 
     USB_Init_Config_s usb_config = {
         .tx_cbk = MotorBenchUsbTxCallback,
@@ -1700,6 +1727,12 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
         case MB_FRAME_INVENTORY_QUERY:
             MotorBenchSendInventory();
             break;
+        case MB_FRAME_DM_SCAN_START:
+            MotorBenchHandleDmScanStart(payload, payload_len);
+            break;
+        case MB_FRAME_DM_SCAN_CANCEL:
+            MotorBenchHandleDmScanCancel();
+            break;
         case MB_FRAME_MOTOR_ADD:
             MotorBenchHandleAdd(payload, payload_len);
             break;
@@ -1795,6 +1828,209 @@ static void MotorBenchHandleEnable(uint8_t *buf, uint16_t len)
  *       crc 与 tail 落在数组空槽上,导致上位机丢掉整帧。
  *       CRC 覆盖 type + len + body,即 buf[1] 起的 2 + body_len 个字节。
  */
+/* ---------------- 达妙主动扫描 ---------------- */
+
+static MotorBenchDmScanState_s mb_dm_scan;
+
+static void MotorBenchSendDmScanReport(uint8_t result, uint8_t state,
+    uint8_t bus, uint8_t first_id, uint8_t last_id, uint8_t current_id,
+    uint8_t found_count, uint16_t master_id, uint16_t reply_id, uint8_t dlc)
+{
+    MB_DmScanReport_s rep;
+    rep.result = result;
+    rep.state = state;
+    rep.bus = bus;
+    rep.first_id = first_id;
+    rep.last_id = last_id;
+    rep.current_id = current_id;
+    rep.found_count = found_count;
+    rep.master_id = master_id;
+    rep.reply_id = reply_id;
+    rep.dlc = dlc;
+    MotorBenchSendTypedFrame(MB_FRAME_DM_SCAN_REPORT, (const uint8_t *)&rep, (uint8_t)sizeof(rep));
+}
+
+static uint8_t MotorBenchDmScanProbe(uint8_t id, uint8_t dlc)
+{
+    CANInstance req;
+    memset(&req, 0, sizeof(req));
+    req.can_handle = mb_dm_scan.handle;
+    req.tx_id = 0x7FFu;
+    req.txconf.StdId = 0x7FFu;
+    req.txconf.IDE = CAN_ID_STD;
+    req.txconf.RTR = CAN_RTR_DATA;
+    req.txconf.DLC = dlc;
+    req.tx_buff[0] = (uint8_t)(id & 0xFFu);
+    req.tx_buff[1] = (uint8_t)((id >> 8) & 0x07u);
+    req.tx_buff[2] = 0x33u;
+    req.tx_buff[3] = 0x07u;
+    mb_dm_scan.responded = 0;
+    mb_dm_scan.found_master = 0;
+    mb_dm_scan.found_reply = 0;
+    uint8_t ok = CANTransmit(&req, 0);
+    mb_dm_scan.probe_start_ms = HAL_GetTick();
+    return ok;
+}
+
+static void MotorBenchDmScanRxCallback(CAN_HandleTypeDef *can_handle, uint32_t std_id,
+                                       uint8_t dlc, const uint8_t *data)
+{
+    if (!mb_dm_scan.active || mb_dm_scan.responded || !data)
+        return;
+    if (can_handle != mb_dm_scan.handle || dlc != 8u || std_id > 0x7ffu)
+        return;
+    uint8_t id = mb_dm_scan.current_id;
+    if (data[0] != (uint8_t)(id & 0xffu) || data[1] != (uint8_t)((id >> 8) & 0x07u) ||
+        data[2] != 0x33u || data[3] != 0x07u)
+        return;
+    uint32_t master = (uint32_t)data[4] | ((uint32_t)data[5] << 8) |
+                      ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
+    if (master > 0x7ffu)
+        return;
+    if ((uint32_t)(HAL_GetTick() - mb_dm_scan.probe_start_ms) > MB_DM_SCAN_STEP_TIMEOUT_MS)
+        return;
+    mb_dm_scan.found_master = (uint16_t)master;
+    mb_dm_scan.found_reply = (uint16_t)std_id;
+    mb_dm_scan.responded = 1;
+}
+
+static void MotorBenchDmScanFinish(uint8_t result, uint8_t state)
+{
+    if (!mb_dm_scan.active)
+        return;
+    CANStopScanFilter(mb_dm_scan.handle);
+    mb_dm_scan.active = 0;
+    MotorBenchSendDmScanReport(result, state, mb_dm_scan.bus, mb_dm_scan.first_id,
+        mb_dm_scan.last_id, mb_dm_scan.current_id, mb_dm_scan.found_count,
+        0, 0, mb_dm_scan.dlc);
+}
+
+static void MotorBenchDmScanAbort(void)
+{
+    if (!mb_dm_scan.active)
+        return;
+    CANStopScanFilter(mb_dm_scan.handle);
+    memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
+}
+
+static void MotorBenchHandleDmScanStart(const uint8_t *payload, uint16_t payload_len)
+{
+    MB_DmScanStartReq_s req;
+    memset(&req, 0, sizeof(req));
+    if (payload_len == sizeof(req))
+        memcpy(&req, payload, sizeof(req));
+    uint8_t bus_out = (req.can_bus == 1u || req.can_bus == 2u) ? req.can_bus : 0u;
+    uint8_t first_out = req.first_id <= MB_DM_SCAN_ID_MAX ? req.first_id : 0u;
+    uint8_t last_out = req.last_id <= MB_DM_SCAN_ID_MAX ? req.last_id : 0u;
+    if (payload_len != sizeof(req) ||
+        (req.can_bus != 1u && req.can_bus != 2u) ||
+        req.first_id < MB_DM_SCAN_ID_MIN || req.first_id > MB_DM_SCAN_ID_MAX ||
+        req.last_id < req.first_id || req.last_id > MB_DM_SCAN_ID_MAX)
+    {
+        MotorBenchSendDmScanReport(MB_ERR_BAD_PARAM, MB_DM_SCAN_STATE_ERROR,
+            bus_out, first_out, last_out, 0, 0, 0, 0, 0);
+        return;
+    }
+    if (mb_dm_scan.active)
+    {
+        MotorBenchSendDmScanReport(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR,
+            req.can_bus, req.first_id, req.last_id, mb_dm_scan.current_id,
+            mb_dm_scan.found_count, 0, 0, mb_dm_scan.dlc);
+        return;
+    }
+    for (uint8_t i = 0; i < MB_CHANNEL_MAX; i++)
+    {
+        if (mb_channels[i].is_used && mb_channels[i].status_bit_enable)
+        {
+            MotorBenchSendDmScanReport(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR,
+                req.can_bus, req.first_id, req.last_id, 0, 0, 0, 0, 0);
+            return;
+        }
+    }
+    CAN_HandleTypeDef *handle = req.can_bus == 1u ? &hcan1 : &hcan2;
+    if (!CANStartScanFilter(handle, MotorBenchDmScanRxCallback))
+    {
+        MotorBenchSendDmScanReport(MB_ERR_NO_RESOURCE, MB_DM_SCAN_STATE_ERROR,
+            req.can_bus, req.first_id, req.last_id, 0, 0, 0, 0, 0);
+        return;
+    }
+    memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
+    mb_dm_scan.active = 1;
+    mb_dm_scan.bus = req.can_bus;
+    mb_dm_scan.first_id = req.first_id;
+    mb_dm_scan.last_id = req.last_id;
+    mb_dm_scan.current_id = req.first_id;
+    mb_dm_scan.dlc = 4u;
+    mb_dm_scan.handle = handle;
+    if (!MotorBenchDmScanProbe(mb_dm_scan.current_id, 4u))
+    {
+        CANStopScanFilter(handle);
+        mb_dm_scan.active = 0;
+        MotorBenchSendDmScanReport(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR,
+            req.can_bus, req.first_id, req.last_id, req.first_id, 0, 0, 0, 4u);
+        return;
+    }
+    MotorBenchSendDmScanReport(MB_OK, MB_DM_SCAN_STATE_RUNNING,
+        req.can_bus, req.first_id, req.last_id, req.first_id, 0, 0, 0, 4u);
+}
+
+static void MotorBenchHandleDmScanCancel(void)
+{
+    if (!mb_dm_scan.active)
+    {
+        MotorBenchSendDmScanReport(MB_OK, MB_DM_SCAN_STATE_CANCELED, 0, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    MotorBenchDmScanFinish(MB_OK, MB_DM_SCAN_STATE_CANCELED);
+}
+
+static void MotorBenchDmScanTask(void)
+{
+    if (!mb_dm_scan.active)
+        return;
+    if (mb_dm_scan.responded)
+    {
+        uint8_t id = mb_dm_scan.current_id;
+        uint8_t dlc = mb_dm_scan.dlc;
+        uint16_t master = mb_dm_scan.found_master;
+        uint16_t reply = mb_dm_scan.found_reply;
+        if (mb_dm_scan.found_count < 0xFFu)
+            mb_dm_scan.found_count++;
+        MotorBenchSendDmScanReport(MB_OK, MB_DM_SCAN_STATE_FOUND, mb_dm_scan.bus,
+            mb_dm_scan.first_id, mb_dm_scan.last_id, id, mb_dm_scan.found_count,
+            master, reply, dlc);
+        if (id >= mb_dm_scan.last_id)
+        {
+            MotorBenchDmScanFinish(MB_OK, MB_DM_SCAN_STATE_DONE);
+            return;
+        }
+        mb_dm_scan.current_id = (uint8_t)(id + 1u);
+        mb_dm_scan.dlc = 4u;
+        if (!MotorBenchDmScanProbe(mb_dm_scan.current_id, 4u))
+            MotorBenchDmScanFinish(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR);
+        return;
+    }
+    uint32_t elapsed = (uint32_t)(HAL_GetTick() - mb_dm_scan.probe_start_ms);
+    if (elapsed < MB_DM_SCAN_STEP_TIMEOUT_MS)
+        return;
+    if (mb_dm_scan.dlc == 4u)
+    {
+        mb_dm_scan.dlc = 8u;
+        if (!MotorBenchDmScanProbe(mb_dm_scan.current_id, 8u))
+            MotorBenchDmScanFinish(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR);
+        return;
+    }
+    if (mb_dm_scan.current_id >= mb_dm_scan.last_id)
+    {
+        MotorBenchDmScanFinish(MB_OK, MB_DM_SCAN_STATE_DONE);
+        return;
+    }
+    mb_dm_scan.current_id++;
+    mb_dm_scan.dlc = 4u;
+    if (!MotorBenchDmScanProbe(mb_dm_scan.current_id, 4u))
+        MotorBenchDmScanFinish(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR);
+}
+
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len)
 {
     uint8_t buf[MB_TYPED_FRAME_MAX];
@@ -2155,6 +2391,8 @@ static void MotorBenchSendHeartbeatAck(void)
 
 void MotorBenchTask(void)
 {
+    MotorBenchDmScanTask();
+
     /* Drivers latch STOP on feedback loss, even if feedback returned between
      * control and this task. Keep bindings/PID, discard the old test target. */
     for (uint8_t i = 0; i < MB_CHANNEL_MAX; i++)
@@ -2487,6 +2725,7 @@ static void MotorBenchLinkLostCallback(void *owner_id)
     (void)owner_id;
 
     MotorBenchStopAll(); /* 安全动作:每次都必须执行,不受日志开关影响 */
+    MotorBenchDmScanAbort(); /* 失联时归还临时扫描过滤器 */
     mb_link_online = 0;   /* 断开即关闭门闩,恢复后需重新握手 */
 
     /*

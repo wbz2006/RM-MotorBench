@@ -102,4 +102,14 @@ uint8_t CANGetFilterUsed(CAN_HandleTypeDef *can_handle);
  */
 uint8_t CANGetFilterFree(CAN_HandleTypeDef *can_handle);
 
+/* ---------------- 临时扫描过滤器 ----------------
+ * 达妙主动扫描期间临时占用一个 32 位掩码 filter bank 接收所有标准帧，
+ * 将原始帧交给回调；停止时禁用并归还 bank，不改变已登记电机的过滤器。 */
+typedef void (*CAN_ScanRxCallback)(CAN_HandleTypeDef *can_handle, uint32_t std_id,
+                                   uint8_t dlc, const uint8_t *data);
+/** Start a temporary accept-all standard-frame filter; returns 1 on success. */
+uint8_t CANStartScanFilter(CAN_HandleTypeDef *can_handle, CAN_ScanRxCallback callback);
+/** Disable/release the temporary scan filter and restore the filter pool. */
+void CANStopScanFilter(CAN_HandleTypeDef *can_handle);
+
 #endif
