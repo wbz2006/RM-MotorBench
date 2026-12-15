@@ -151,9 +151,14 @@ export function predictRxId(kind, motorId) {
   return 0;
 }
 
-/** ID 上限(MB_CHANNEL_MAX / 电调拨码范围) */
+/** 电调拨码 ID 范围(C620/C610 为 1~8;GM6020 硬件拨码仅 1~7) */
 export const MOTOR_ID_MIN = 1;
 export const MOTOR_ID_MAX = 8;
+
+/** 指定型号实际的拨码 ID 上限:GM6020 的 3 位拨码没有 ID8 */
+export function motorIdMax(kind) {
+  return kind === MotorKind.GM6020 ? 7 : MOTOR_ID_MAX;
+}
 
 /**
  * 计算某总线上哪些电调 ID 还可安全使用
@@ -180,7 +185,7 @@ export function availableIds(canBus, inventory, kind) {
   }
 
   const free = [];
-  for (let id = MOTOR_ID_MIN; id <= MOTOR_ID_MAX; id++) {
+  for (let id = MOTOR_ID_MIN; id <= motorIdMax(kind); id++) {
     if (!taken.has(predictRxId(kind, id))) free.push(id);
   }
   return free;
@@ -251,7 +256,7 @@ export function describeConflict(canBus, inventory, kind, motorId) {
   if (otherIsDji3xxx && !meIsDji3xxx) {
     /* 我要加的是 6020,占位的是 3508/2006 → 建议改 3508/2006 */
     advice = `请改 ${other}(CAN${canBus} 拨码 ID${hit.existing.motorId})的拨码,`
-      + `或把本颗 6020 拨到 5~8(0x209~0x20C 与它们不重叠)`;
+      + `或把本颗 6020 拨到 5~7(0x209~0x20B 与它们不重叠)`;
   } else if (meIsDji3xxx && !otherIsDji3xxx) {
     advice = `本颗 ${me} 与已是 6020 的 ${other} 冲突。`
       + `6020 与 3508/2006 的 ID 区间只在"相差 4"时重叠,`

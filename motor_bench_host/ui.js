@@ -19,6 +19,7 @@ import {
   RX_ID_MAX,
   MOTOR_ID_MIN,
   MOTOR_ID_MAX,
+  motorIdMax,
   LoopType,
   boardLabelFromFlags,
 } from './protocol.js';
@@ -199,9 +200,10 @@ function readMotorIdInput() {
   if (needsRxId(kind)) return readHexId($('#addId').value, 0xff, '发送 ID');
   const raw = $('#addId').value.trim();
   const value = Number(raw);
-  return /^\d+$/.test(raw) && value >= MOTOR_ID_MIN && value <= MOTOR_ID_MAX
+  const max = motorIdMax(kind);
+  return /^\d+$/.test(raw) && value >= MOTOR_ID_MIN && value <= max
     ? { ok: true, value }
-    : { ok: false, value: 0, msg: `ID 需填 ${MOTOR_ID_MIN}~${MOTOR_ID_MAX} 的整数` };
+    : { ok: false, value: 0, msg: `ID 需填 ${MOTOR_ID_MIN}~${max} 的整数` };
 }
 
 function readRxIdInput() {
@@ -216,9 +218,10 @@ function syncRxIdVisibility() {
   $('#addIdLabel').textContent = dm ? '发送 ID / TX' : '电调 ID';
   $('#addId').inputMode = dm ? 'text' : 'numeric';
   $('#addId').setAttribute('aria-label', dm ? '发送 ID 十六进制' : '电调 ID');
+  const kind = Number($('#addKind').value);
   $('#addIdHelp').textContent = dm
     ? 'CAN 按实际接线选择。TX 对应电调 CAN ID，RX 对应 Master ID；两项均按十六进制填写，0x 前缀已提供。'
-    : 'CAN 总线按实际接线选择，电调 ID 填 1～8，与电调上的实际设置一致。';
+    : `CAN 总线按实际接线选择，${kind === MotorKind.GM6020 ? 'GM6020 ' : ''}电调 ID 填 1～${motorIdMax(kind)}，与电调上的实际设置一致。`;
 }
 
 function formatMotorId(m) {

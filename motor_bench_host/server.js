@@ -50,6 +50,9 @@ import {
   parseInventory,
   parseMotorAddAck,
   MBResult,
+  usesDjiIdSegment,
+  motorIdMax,
+  MOTOR_ID_MIN,
 } from './protocol.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -285,6 +288,11 @@ wss.on('connection', (ws) => {
        *   会让用户以为是板子上过滤器用完了,排查方向完全跑偏。
        */
       const { kind, canBus, motorId, rxId = 0 } = cmd;
+      if (usesDjiIdSegment(kind) &&
+          (!Number.isInteger(motorId) || motorId < MOTOR_ID_MIN || motorId > motorIdMax(kind))) {
+        ws.send(JSON.stringify({ type: 'error', message: `电调 ID 必须为 ${MOTOR_ID_MIN}~${motorIdMax(kind)} 的整数` }));
+        return;
+      }
       if (!Number.isInteger(rxId) || rxId < 0 || rxId > 0x7ff) {
         ws.send(JSON.stringify({ type: 'error', message: '反馈 ID 必须为 0~2047 的整数' }));
         return;
@@ -300,6 +308,11 @@ wss.on('connection', (ws) => {
     } else if (cmd.type === 'removeMotor') {
       /* rxId 须与添加时一致,否则板端找不到目标返回 NOT_PROVISIONED */
       const { kind, canBus, motorId, rxId = 0 } = cmd;
+      if (usesDjiIdSegment(kind) &&
+          (!Number.isInteger(motorId) || motorId < MOTOR_ID_MIN || motorId > motorIdMax(kind))) {
+        ws.send(JSON.stringify({ type: 'error', message: `电调 ID 必须为 ${MOTOR_ID_MIN}~${motorIdMax(kind)} 的整数` }));
+        return;
+      }
       if (!Number.isInteger(rxId) || rxId < 0 || rxId > 0x7ff) {
         ws.send(JSON.stringify({ type: 'error', message: '反馈 ID 必须为 0~2047 的整数' }));
         return;
