@@ -2037,6 +2037,36 @@ console.log('\n== 27. add-motor panel: conflict hint and available-ID list ==');
       findConflict(1, inv1, MotorKind.M2006, 2) === null);
   }
 
+  /* ---- 跨型号登记:同 ID 不同反馈段允许,同总线同反馈仍拒绝 ---- */
+  {
+    const withRx = (items) => items.map(([kind, canBus, motorId, rxId]) => ({ kind, canBus, motorId, rxId }));
+    const inv1 = withRx([[MotorKind.M3508, 1, 1, 0]]);
+    check('M3508#1 and GM6020#1 may share device ID 1 on one bus',
+      findConflict(1, inv1, MotorKind.GM6020, 1, 0) === null
+      && describeConflict(1, inv1, MotorKind.GM6020, 1, 0) === '');
+    check('same-model duplicate is reported before registration',
+      findConflict(1, inv1, MotorKind.M3508, 1, 0)?.reason === 'duplicate');
+    check('3508 ID5 and 6020 ID1 are rejected on one bus',
+      findConflict(1, withRx([[MotorKind.GM6020, 1, 1, 0]]), MotorKind.M3508, 5, 0)?.rxId === 0x205
+      && findConflict(1, withRx([[MotorKind.M3508, 1, 5, 0]]), MotorKind.GM6020, 1, 0)?.rxId === 0x205);
+    check('cross-bus addresses never conflict',
+      findConflict(2, withRx([[MotorKind.GM6020, 1, 1, 0]]), MotorKind.M3508, 5, 0) === null);
+
+    const dm = withRx([[MotorKind.DM, 1, 2, 0]]);
+    check('explicit DM RX conflict is reported on the same bus',
+      findConflict(1, dm, MotorKind.DM8009P, 3, 0)?.rxId === 0
+      && findConflict(1, dm, MotorKind.DM8009P, 3, 0)?.reason === 'rx');
+    check('explicit DM RX conflict is isolated per bus',
+      findConflict(2, dm, MotorKind.DM8009P, 3, 0) === null);
+    check('DM4310 and DM8009P sharing TX are reported as duplicate',
+      findConflict(1, dm, MotorKind.DM8009P, 2, 0x11)?.reason === 'duplicate');
+    check('DJI derived RX and explicit DM RX collide across models',
+      findConflict(1, withRx([[MotorKind.GM6020, 1, 1, 0]]), MotorKind.DM, 6, 0x205)?.rxId === 0x205);
+    check('explicit RX conflict message names RX and both motors',
+      /RX|反馈 ID/.test(describeConflict(1, dm, MotorKind.DM8009P, 3, 0))
+      && /DM4310|DM8009P|达妙/.test(describeConflict(1, dm, MotorKind.DM8009P, 3, 0)));
+  }
+
   /*
    * ---- 提示文案:用户要求的两点必须都在 ----
    *   ① 告诉用户改 3508/2006
