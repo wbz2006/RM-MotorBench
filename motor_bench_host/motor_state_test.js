@@ -933,6 +933,36 @@ static int position_control(const char *speed_pid, const char *angle_pid, const 
     puts("PASS real M2006/DM position cascade, all DJI masks, relative enable origins, correction signs, zero-target hold and stale-feedback rejection");
     return failures ? 1 : 0;
 }
+static int reset_split_at(const char *hex, const char *hb, unsigned split)
+{
+    unsigned total = (unsigned)strlen(hex) / 2;
+    CHECK(split > 0 && split < total);
+    MotorBenchInitUSB();
+    receive_hex(hb);
+    DJIMotorInstance *a = make_motor(0, 1, 1);
+    DJIMotorInstance *b = make_motor(7, 1, 2);
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    CHECK(MotorBenchSetRef(0, 1000) == MB_OK);
+    CHECK(MotorBenchSetEnable(7, 1) == MB_OK);
+    CHECK(MotorBenchSetRef(7, -500) == MB_OK);
+    tick();
+    CHECK(output(a) != 0 && output(b) != 0);
+    char part[256];
+    memcpy(part, hex, split * 2);
+    part[split * 2] = '\0';
+    receive_hex(part);
+    receive_hex(hex + split * 2);
+    tick();
+    CHECK(output(a) == 0 && output(b) == 0);
+    CHECK(a->motor_controller.pid_ref == 0 && b->motor_controller.pid_ref == 0);
+    MB_TelemetryItem_s item;
+    for (unsigned i = 0; i < MB_CHANNEL_MAX; i++)
+        CHECK(MotorBenchGetMeasure(i, &item) != MB_OK);
+    CHECK(MotorBenchGetInventoryCount() == 2);
+    print_wire("RESET_WIRE");
+    if (!failures) printf("PASS reset split at byte %u releases all channels\n", split);
+    return failures ? 1 : 0;
+}
 static int receive_add(const char *hex, const char *remove_hex) {
     MotorBenchInitUSB();
     MotorBenchSetMotorFactory(create_dm, NULL);
@@ -1417,6 +1447,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "feeder-steps")) return feeder_steps();
     if (argc == 5 && !strcmp(argv[1], "position")) return position_control(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "rx")) return receive_add(argv[2], argv[3]);
+    if (argc == 5 && !strcmp(argv[1], "reset-split-at")) return reset_split_at(argv[2], argv[3], (unsigned)atoi(argv[4]));
     if (argc == 4 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "reset-split"))) {
         MotorBenchInitUSB();
         receive_hex(argv[3]);
@@ -1438,9 +1469,8 @@ int main(int argc, char **argv) {
             receive_hex(prefix);
             receive_hex(argv[2] + chars);
             MB_TelemetryItem_s pending;
-            CHECK(MotorBenchGetMeasure(7, &pending) == MB_OK);
-            puts("PASS reproduced lost channel 7 when reset command crosses USB packet boundary");
-            receive_hex(argv[2] + strlen(argv[2]) - 14);
+            CHECK(MotorBenchGetMeasure(7, &pending) != MB_OK);
+            puts("PASS split reset across USB packet boundary keeps channel 7 unbind");
         } else {
             /* Deliver the stop+first-unbind, then one acknowledged channel at
              * a time, matching the browser's current reset sequence. */
@@ -1677,6 +1707,21 @@ try {
     [[FrameType.MOTOR_UNBIND, 0]]);
   // Complete sequence for the native test, also reproduces the old 61-byte batch.
   const resetBytes = Buffer.concat([resetStart, ...Array.from({ length: 7 }, (_, i) => buildUnbind(i + 1))]);
+  {
+    for (let split = 1; split < resetBytes.length; split++) {
+      // Independent parsers would lose a frame; a real stream parser must keep pending bytes.
+      const parser = new FrameParser();
+      const all = [...parser.push(resetBytes.subarray(0, split)), ...parser.push(resetBytes.subarray(split))];
+      assert.equal(all.length, 9, `host parser must keep pending frame across split ${split}`);
+      assert.equal(all[0].type, FrameType.ALL_STOP);
+      assert.equal(all.filter(f => f.type === FrameType.MOTOR_UNBIND).length, 8);
+    }
+    const stream = Buffer.concat([resetBytes, buildHeartbeat(), resetBytes]);
+    const parser = new FrameParser();
+    const all = [...parser.push(stream.subarray(0, 37)), ...parser.push(stream.subarray(37))];
+    assert.equal(all.length, 19, 'host parser handles consecutive frames across reads');
+    console.log('PASS host FrameParser preserves pending requests across every split point and consecutive frames');
+  }
 
   const resetFunction = ui.match(/function resetTestChannels\(\) \{[\s\S]*?\n\}/)?.[0];
   const resetStep = ui.match(/function sendResetChannel\(start = false\) \{[\s\S]*?\n\}/)?.[0];
@@ -1988,6 +2033,28 @@ int main(void) {
     assert.deepEqual(resetAcks.map(f => [f.payload[0], f.payload[1]]),
       Array.from({ length: 8 }, (_, i) => [i, i === 0 || i === 7 ? 0 : 1]));
     process.stdout.write(resetOutput.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
+  }
+  {
+    const resetHex = resetBytes.toString('hex');
+    const hbHex = buildHeartbeat().toString('hex');
+    const expectedAcks = Array.from({ length: 8 }, (_, i) => [i, i === 0 || i === 7 ? 0 : 1]);
+    for (let split = 1; split < resetBytes.length; split++) {
+      let resetOutput;
+      try {
+        resetOutput = execFileSync(exe, ['reset-split-at', resetHex, hbHex, String(split)],
+          { env, encoding: 'utf8', stdio: 'pipe' });
+      } catch (error) {
+        process.stderr.write(`split ${split}: ${error.stdout ?? ''}${error.stderr ?? error.message}\n`);
+        throw error;
+      }
+      const wire = resetOutput.match(/RESET_WIRE ([0-9a-f]+)/)?.[1];
+      assert.ok(wire, `split ${split} must produce unbind acknowledgements`);
+      const resetAcks = new FrameParser().push(Buffer.from(wire, 'hex')).filter(f => f.type === FrameType.UNBIND_ACK);
+      assert.equal(resetAcks.length, 8, `split ${split} must not lose the cut unbind frame`);
+      assert.deepEqual(resetAcks.map(f => [f.payload[0], f.payload[1]]), expectedAcks,
+        `split ${split} must preserve all channel results`);
+    }
+    console.log(`PASS firmware reset split sweep across all ${resetBytes.length - 1} byte boundaries`);
   }
   }
 } catch (error) {
