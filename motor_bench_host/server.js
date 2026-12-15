@@ -49,6 +49,7 @@ import {
   parseTelemetry,
   parseInventory,
   parseMotorAddAck,
+  resolveRequestRxId,
   MBResult,
 } from './protocol.js';
 
@@ -284,12 +285,13 @@ wss.on('connection', (ws) => {
        *   必须给出对应错误码 —— 早前误用了 NO_RESOURCE(资源不足),
        *   会让用户以为是板子上过滤器用完了,排查方向完全跑偏。
        */
-      const { kind, canBus, motorId, rxId = 0 } = cmd;
-      if (!Number.isInteger(rxId) || rxId < 0 || rxId > 0x7ff) {
-        ws.send(JSON.stringify({ type: 'error', message: '反馈 ID 必须为 0~2047 的整数' }));
+      const { kind, canBus, motorId } = cmd;
+      const rx = resolveRequestRxId(kind, cmd.rxId);
+      if (!rx.ok) {
+        ws.send(JSON.stringify({ type: 'error', message: rx.message }));
         return;
       }
-      if (!writeToSerial(buildMotorAdd(kind, canBus, motorId, rxId))) {
+      if (!writeToSerial(buildMotorAdd(kind, canBus, motorId, rx.value))) {
         ws.send(JSON.stringify({
           type: 'motorAck',
           data: { result: MBResult.BAD_PARAM, kind, canBus, motorId,
@@ -299,12 +301,13 @@ wss.on('connection', (ws) => {
       }
     } else if (cmd.type === 'removeMotor') {
       /* rxId 须与添加时一致,否则板端找不到目标返回 NOT_PROVISIONED */
-      const { kind, canBus, motorId, rxId = 0 } = cmd;
-      if (!Number.isInteger(rxId) || rxId < 0 || rxId > 0x7ff) {
-        ws.send(JSON.stringify({ type: 'error', message: '反馈 ID 必须为 0~2047 的整数' }));
+      const { kind, canBus, motorId } = cmd;
+      const rx = resolveRequestRxId(kind, cmd.rxId);
+      if (!rx.ok) {
+        ws.send(JSON.stringify({ type: 'error', message: rx.message }));
         return;
       }
-      if (!writeToSerial(buildMotorRemove(kind, canBus, motorId, rxId))) {
+      if (!writeToSerial(buildMotorRemove(kind, canBus, motorId, rx.value))) {
         ws.send(JSON.stringify({
           type: 'motorAck',
           data: { result: MBResult.BAD_PARAM, kind, canBus, motorId,

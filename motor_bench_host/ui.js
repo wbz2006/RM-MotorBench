@@ -186,11 +186,11 @@ function showAddMsg(text, isError) {
 }
 
 /** Damiao IDs are entered and displayed as hexadecimal; wire values remain numbers. */
-function readHexId(value, max, label) {
+function readHexId(value, max, label, min = 1) {
   const raw = value.trim().replace(/^0x/i, '');
   if (!/^[0-9a-f]+$/i.test(raw)) return { ok: false, value: 0, msg: `${label} 请填写十六进制 ID` };
   const id = Number.parseInt(raw, 16);
-  if (id < 1 || id > max) return { ok: false, value: 0, msg: `${label} 范围为 0x01~0x${max.toString(16).toUpperCase()}` };
+  if (id < min || id > max) return { ok: false, value: 0, msg: `${label} 范围为 0x${min.toString(16).toUpperCase().padStart(2, '0')}~0x${max.toString(16).toUpperCase()}` };
   return { ok: true, value: id };
 }
 
@@ -205,8 +205,10 @@ function readMotorIdInput() {
 }
 
 function readRxIdInput() {
-  if (!needsRxId(Number($('#addKind').value))) return { ok: true, value: 0 };
-  return readHexId($('#addRxId').value, RX_ID_MAX, '反馈 ID');
+  const kind = Number($('#addKind').value);
+  if (!needsRxId(kind)) return { ok: true, value: 0 };
+  const min = kind === MotorKind.DM || kind === MotorKind.DM8009P ? 0 : 1;
+  return readHexId($('#addRxId').value, RX_ID_MAX, '反馈 ID', min);
 }
 
 function syncRxIdVisibility() {

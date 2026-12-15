@@ -133,6 +133,34 @@ export const RX_ID_MIN = 0;
 export const RX_ID_MAX = 0x7ff;
 
 /**
+ * 校验一次建/拆电机请求里的 rx_id。
+ *
+ * @note 达妙 Master ID 可以为 0,所以"没有填写"与"显式填写 00"必须区分:
+ *   需要 rx_id 的型号在 JSON 里缺少 rxId(或为 null)一律拒绝,不能悄悄
+ *   默认成 0;网页端显式填 `00` 时会传数值 0,此时应放行。
+ *   HT04 的反馈 ID 不能为 0。DJI/LK 仍然沿用缺省 0。
+ *
+ * @returns {{ok:true, value:number}|{ok:false, message:string}}
+ */
+export function resolveRequestRxId(kind, rxId) {
+  if (!needsRxId(kind)) {
+    const value = rxId === undefined ? 0 : rxId;
+    if (!Number.isInteger(value) || value < RX_ID_MIN || value > RX_ID_MAX) {
+      return { ok: false, message: '反馈 ID 必须为 0~2047 的整数' };
+    }
+    return { ok: true, value };
+  }
+  if (!Number.isInteger(rxId)) {
+    return { ok: false, message: '请填写反馈 ID;Master ID 为 0 时请显式填写 00' };
+  }
+  const min = kind === MotorKind.HT ? 1 : 0;
+  if (rxId < min || rxId > RX_ID_MAX) {
+    return { ok: false, message: `反馈 ID 范围为 0x${min.toString(16).toUpperCase().padStart(2, '0')}~0x${RX_ID_MAX.toString(16).toUpperCase()}` };
+  }
+  return { ok: true, value: rxId };
+}
+
+/**
  * 预估某配置算出的反馈 ID(rx_id)
  *
  * @note 必须与固件 motor_bench.c 的 MotorBenchPredictRxId() 一致:

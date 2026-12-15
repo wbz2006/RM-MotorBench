@@ -662,21 +662,21 @@ uint8_t MotorBenchAddMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_i
     /*
      * rx_id 合法性(2026-10-17 新增,2026-10-19 扩展到 HT)。
      *
-     * @attention 需要 rx_id 非零的型号:DM 两型 + HT04。
-     *   - DM:MIT 协议,发送/接收两个独立 ID,上位机必须都给;
+     * @attention 需要显式填写 rx_id 的型号:DM 两型 + HT04。
+     *   - DM:MIT 协议,发送/接收两个独立 ID,Master ID 允许为 0;
      *   - HT:HTMotorInit() 直接拿 can_init_config.rx_id 建过滤器,
-     *     不内部改写,所以同样要显式给。
+     *     不内部改写,所以同样要显式给且不能为 0。
      *   其余型号(DJI 三型 + LK)的 rx_id 由驱动内部计算,上位机传什么都被忽略。
      *
-     *   但**必须显式要求这些型号传 0**,否则用户随手填一个值,
+     *   其余型号(DJI 三型 + LK)必须传 0,否则用户随手填一个值,
      *   界面上会误以为它生效了,而实际完全没有作用 ——
      *   这种"看起来配了、其实没生效"的静默忽略比报错更难排查。
      */
     if (MotorBenchIsDMKind(kind) || kind == MB_MOTOR_HT)
     {
-        if (rx_id == 0 || rx_id > 0x7ff)
+        if (rx_id > 0x7ff || (kind == MB_MOTOR_HT && rx_id == 0))
         {
-            LOGERROR("[motor_bench] add rejected: kind %d needs a non-zero rx_id (feedback ID)", (int)kind);
+            LOGERROR("[motor_bench] add rejected: kind %d has invalid rx_id (feedback ID)", (int)kind);
             return MB_ERR_BAD_PARAM;
         }
     }

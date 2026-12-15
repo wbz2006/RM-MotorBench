@@ -133,6 +133,16 @@ if (!process.versions.electron) {
       assert.equal(await evaluate('document.activeElement.id'), 'addKind');
       await evaluate('document.querySelector("#addKind").value = "4"; document.querySelector("#addKind").dispatchEvent(new Event("change"))');
       assert.match(await text('#addIdHelp'), /Master ID/);
+      await evaluate('document.querySelector("#addId").value = "02"; document.querySelector("#addRxId").value = ""');
+      const dmAddsBefore = commands.filter(c => c.type === 'addMotor').length;
+      await click('#addMotor');
+      assert.equal(commands.filter(c => c.type === 'addMotor').length, dmAddsBefore, 'empty DM RX is rejected in the browser');
+      assert.match(await text('#addMsg'), /请填写十六进制 ID/);
+      await evaluate('document.querySelector("#addRxId").value = "00"');
+      await click('#addMotor');
+      await until(() => commands.some(c => c.type === 'addMotor' && c.kind === 4 && c.rxId === 0), 'explicit DM Master ID 0 sent');
+      send('motorAck', { kind: 4, canBus: 1, motorId: 2, rxId: 0, result: 1 });
+      await until(() => evaluate('document.querySelector("#addMotor").disabled === false'), 'failed DM add released pending state');
       await evaluate('document.querySelector("#addKind").value = "2"; document.querySelector("#addKind").dispatchEvent(new Event("change")); document.querySelector("#addId").value = "2"');
       await click('#addMotor');
       await until(() => commands.some(c => c.type === 'addMotor'), 'add request');
