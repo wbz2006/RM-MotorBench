@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { MotorKindLabel } from './protocol.js';
 import assert from 'node:assert/strict';
 import { firmwareRoot } from './firmware_test_paths.js';
-import { FrameParser, FrameType, buildFrame, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, buildSetShaftRatio, buildQueryShaftRatio, parseShaftRatioAck, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS } from './protocol.js';
+import { FrameParser, FrameType, buildFrame, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, buildSetShaftRatio, buildQueryShaftRatio, parseShaftRatioAck, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS, MBResult } from './protocol.js';
 
 const root = firmwareRoot;
 const badShaftRatioPayload = Buffer.alloc(5);
@@ -1732,9 +1732,10 @@ try {
   const clickBody = ui.match(/r\('enable'\)\.onclick = \(\) => \{([\s\S]*?)\n    \};/)[1];
   const handle = server.match(/function handleCommand\(cmd\) \{[\s\S]*?\n\}/)[0];
   const writes = [];
+  const broadcasts = [];
   const context = { Buffer, Number, buildEnable, buildSetRef, buildPositionStep,
-    buildAllStop, buildUnbind,
-    writeToSerial: (buf) => writes.push(buf), broadcast: () => {} };
+    buildAllStop, buildUnbind, buildSetShaftRatio, buildQueryShaftRatio, MBResult,
+    writeToSerial: (buf) => writes.push(buf), broadcast: (msg) => broadcasts.push(msg) };
   vm.runInNewContext(handle, context);
   context.handleCommand({type:'positionStep',channelId:0,requestId:5,delta:45,tolerance:2.25});
   const extendedStep = new FrameParser().push(writes.pop())[0];
@@ -1763,6 +1764,20 @@ try {
   assert.equal(frames.length, 1);
   assert.equal(frames[0].payload[1], 0);
   console.log('PASS browser enable forwards the displayed zero/nonzero target, confirmation and stop');
+  writes.length = 0; broadcasts.length = 0;
+  context.handleCommand({ type: 'setShaftRatio', channelId: 2, ratio: 268 });
+  const ratioFrame = new FrameParser().push(writes.pop())[0];
+  assert.equal(ratioFrame.type, FrameType.SHAFT_RATIO_SET);
+  assert.equal(ratioFrame.payload[0], 2);
+  assert.equal(ratioFrame.payload.readFloatLE(1), 268);
+  context.handleCommand({ type: 'queryShaftRatio', channelId: 3 });
+  const ratioQuery = new FrameParser().push(writes.pop())[0];
+  assert.equal(ratioQuery.type, FrameType.SHAFT_RATIO_QUERY);
+  assert.deepEqual([...ratioQuery.payload], [3]);
+  context.handleCommand({ type: 'setShaftRatio', channelId: 0, ratio: 0 });
+  assert.equal(writes.length, 0, 'invalid shaft ratio never reaches serial');
+  assert.equal(broadcasts.find(m => m.type === 'shaftRatioAck')?.data.result, MBResult.BAD_PARAM);
+  console.log('PASS backend forwards 268:1 shaft ratio configuration/query and rejects invalid values before serial');
   click(new Map(), 1, num, () => true, (cmd) => context.handleCommand(cmd), () => false);
   assert.equal(writes.length, 0, 'a fresh or unbound page must not enable an old board channel');
   context.handleCommand({ type: 'resetChannels' });

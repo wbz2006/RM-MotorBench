@@ -19,6 +19,10 @@ import {
   RX_ID_MAX,
   MOTOR_ID_MIN,
   MOTOR_ID_MAX,
+  defaultShaftRatio,
+  validShaftRatio,
+  SHAFT_RATIO_MIN,
+  SHAFT_RATIO_MAX,
   LoopType,
   boardLabelFromFlags,
 } from './protocol.js';
@@ -62,8 +66,10 @@ let serverSupportsReset = false;
 let serverSupportsLoop = false;
 let serverSupportsPositionStep = false;
 let serverSupportsStepTolerance = false;
+let serverSupportsShaftRatio = false;
 let firmwareSupportsPositionStep = false;
 let firmwareSupportsShaftPosition = false;
+let firmwareSupportsShaftRatio = false;
 let firmwareSupportsPositionReady = false;
 let firmwareSupportsStepTolerance = false;
 let firmwareSupportsSpeedRamp = false;
@@ -79,6 +85,10 @@ const boundLoopMasks = new Map();
 const pendingLoopChanges = new Map();
 const pendingPidApplies = new Map();
 const channelCalculators = new Map();
+const shaftRatioByChannel = new Map();
+const shaftRatioQueried = new Set();
+const pendingShaftRatio = new Map();
+const shaftRatioNotice = new Map();
 
 function cancelPidResume(i) {
   const pending = pendingPidApplies.get(i);
@@ -90,6 +100,63 @@ function clearPendingPid(i) {
   pendingPidApplies.delete(i);
 }
 
+function clearPendingShaftRatio(i) {
+  const timer = pendingShaftRatio.get(i);
+  if (timer) clearTimeout(timer);
+  pendingShaftRatio.delete(i);
+}
+
+function clearShaftRatioState() {
+  for (const timer of pendingShaftRatio.values()) clearTimeout(timer);
+  pendingShaftRatio.clear();
+  shaftRatioByChannel.clear();
+  shaftRatioQueried.clear();
+  shaftRatioNotice.clear();
+}
+
+function formatShaftRatio(ratio) {
+  return String(Number(Number(ratio).toFixed(4)));
+}
+
+function channelShaftRatio(i) {
+  const fallback = defaultShaftRatio(currentChannelKind(i));
+  if (!firmwareSupportsShaftRatio) return fallback;
+  const stored = shaftRatioByChannel.get(i);
+  return validShaftRatio(stored) ? stored : fallback;
+}
+
+function applyShaftRatio(i) {
+  const el = ch(i);
+  if (!el) return;
+  const input = el.querySelector('[data-role="shaftRatio"]');
+  const msg = el.querySelector('[data-role="shaftRatioMsg"]');
+  const t = telemetryByChannel.get(i);
+  const ratio = Number(input.value);
+  const fail = (text) => {
+    shaftRatioNotice.set(i, { text, error: true });
+    msg.className = 'hint error';
+    msg.textContent = text;
+  };
+  if (!validShaftRatio(ratio))
+    return fail(`轴比必须为 ${SHAFT_RATIO_MIN}～${SHAFT_RATIO_MAX} 之间的有限数值`);
+  if (!firmwareSupportsShaftRatio) return fail('当前固件不支持自定义轴比，请更新固件');
+  if (!serverSupportsShaftRatio) return fail('后台版本过旧，请重启上位机服务');
+  if (!sessionChannels.has(i) || !t) return fail('请先绑定电机');
+  if (t.enabled) return fail('请先停止该通道电机，再修改轴比');
+  if (pendingShaftRatio.has(i)) return;
+  clearPendingShaftRatio(i);
+  shaftRatioNotice.set(i, { text: '正在配置轴比…', error: false });
+  const timer = setTimeout(() => {
+    if (!pendingShaftRatio.has(i)) return;
+    pendingShaftRatio.delete(i);
+    shaftRatioNotice.set(i, { text: '轴比配置未收到确认，请检查连接后重试', error: true });
+    renderChannel(i);
+  }, 1500);
+  pendingShaftRatio.set(i, timer);
+  send({ type: 'setShaftRatio', channelId: i, ratio });
+  renderChannel(i);
+}
+
 function clearTestChannels() {
   stopAllPrograms('测试通道已清空');
   for (const i of pendingPidApplies.keys()) clearPendingPid(i);
@@ -99,6 +166,7 @@ function clearTestChannels() {
   sessionChannels.clear();
   pendingUnbindChannels.clear();
   telemetryByChannel.clear();
+  clearShaftRatioState();
   for (const i of channelIds()) {
     const el = ch(i);
     if (!el) continue;
@@ -387,6 +455,10 @@ function buildChannels(count = inventory.length) {
     pendingUnbindChannels.delete(i);
     boundLoopMasks.delete(i);
     telemetryByChannel.delete(i);
+    clearPendingShaftRatio(i);
+    shaftRatioByChannel.delete(i);
+    shaftRatioQueried.delete(i);
+    shaftRatioNotice.delete(i);
     pidStateByChannel.delete(i);
     channelCalculators.get(i)?.destroy();
     channelCalculators.delete(i);
@@ -509,7 +581,7 @@ function loaderTestState(i) {
     !Number.isFinite(t.angle) || !Number.isFinite(t.ref) ? '位置反馈无效' : '';
   const positionMode = !!(mask & LoopType.ANGLE_LOOP);
   const kind = currentChannelKind(i);
-  const builtInRatio = kind === MotorKind.M2006 ? 36 : kind === MotorKind.M3508 ? 19 : 1;
+  const builtInRatio = channelShaftRatio(i);
   return { reason, positionMode, enabled: !!t?.enabled, tolerance: 1, // MB_POSITION_READY_TOLERANCE_DEG, in output-shaft degrees.
     builtInRatio, angle: t?.angle, ref: t?.ref, receivedAt: t?.receivedAt };
 }
@@ -917,6 +989,26 @@ function renderChannel(i) {
   const r = (role) => el.querySelector(`[data-role="${role}"]`);
   const spec = MOTOR_SPEC[MotorKindLabel[currentChannelKind(i)]];
   const positionMode = !!((boundLoopMasks.get(i) ?? readLoopMask(i)) & LoopType.ANGLE_LOOP);
+  const ratio = channelShaftRatio(i);
+  const ratioInput = r('shaftRatio');
+  const ratioApply = r('shaftRatioApply');
+  const ratioMsg = r('shaftRatioMsg');
+  const ratioPending = pendingShaftRatio.has(i);
+  const ratioBound = sessionChannels.has(i) && !!t;
+  let ratioReason = '';
+  if (!ratioBound) ratioReason = '绑定电机后可配置轴比';
+  else if (!serverSupportsShaftRatio) ratioReason = '后台版本过旧，无法配置轴比';
+  else if (!firmwareSupportsShaftRatio) ratioReason = '旧固件固定减速比，不支持自定义';
+  else if (t?.enabled) ratioReason = '运行中不可修改轴比，请先停机';
+  const ratioEditable = ratioBound && serverSupportsShaftRatio && firmwareSupportsShaftRatio && !t?.enabled && !ratioPending;
+  ratioInput.disabled = !ratioEditable;
+  ratioApply.disabled = !ratioEditable;
+  if (document.activeElement !== ratioInput && !ratioPending) ratioInput.value = formatShaftRatio(ratio);
+  ratioInput.title = ratioReason || '轴比 = 转子转数 / 输出轴转数；停机时可配置，范围 0.01～10000';
+  ratioApply.title = ratioInput.title;
+  const ratioNotice = shaftRatioNotice.get(i);
+  ratioMsg.className = ratioNotice ? (ratioNotice.error ? 'hint error' : 'hint') : 'hint';
+  ratioMsg.textContent = ratioNotice?.text || ratioReason || `当前轴比 ${formatShaftRatio(ratio)}:1（转子 : 输出轴）`;
   const speedUnit = positionMode ? 'deg' : (spec?.unit || 'rpm');
   const primaryLabel = positionMode ? '实测位置' : '实测转速';
   const feedbackLabel = spec?.feedbackLabel || '反馈';
@@ -989,8 +1081,13 @@ function renderChannel(i) {
   r('zero').title = positionMode ? '将目标设为本次使能的 0°，返回该零点；不重新定义零点'
     : fastZero ? `快速制动至 0 ${spec.unit}，保持速度闭环使能；停机按钮会撤销使能`
     : '把目标设为 0 并下发；电机仍保持当前使能状态';
+  const ratioHelp = firmwareSupportsShaftPosition
+    ? (firmwareSupportsShaftRatio
+      ? `位置输入及曲线均为输出轴角度；当前轴比 ${formatShaftRatio(ratio)}:1（转子 : 输出轴）已换算。`
+      : '位置输入及曲线均为减速箱输出轴角度；M2006 内置 36:1、M3508 内置 19:1 已换算。')
+    : '旧固件：M2006/M3508 仍为转子角度，请更新固件至 A 1.20 / C 1.14。';
   setText(r('targetHelp'), positionMode
-    ? `每次从停机切换到使能，以当前位置为 0°；「归零」返回本次零点。${firmwareSupportsShaftPosition ? '位置输入及曲线均为减速箱输出轴角度；M2006 内置 36:1、M3508 内置 19:1 已换算。' : '旧固件：M2006/M3508 仍为转子角度，请更新固件至 A 1.20 / C 1.14。'}`
+    ? `每次从停机切换到使能，以当前位置为 0°；「归零」返回本次零点。${ratioHelp}`
     : `${spec?.speedLimitHint ? spec.speedLimitHint + ' ' : ''}${rampHint}输入目标后按 Enter 或移开焦点下发；滑块松手时下发。未使能时可预填目标，点击使能执行；非零目标会立即转动。`);
 
   /*
@@ -1243,6 +1340,10 @@ function fillMotorOptions() {
       sessionChannels.delete(i);
       pendingUnbindChannels.delete(i);
       telemetryByChannel.delete(i);
+      clearPendingShaftRatio(i);
+      shaftRatioByChannel.delete(i);
+      shaftRatioQueried.delete(i);
+      shaftRatioNotice.delete(i);
       getChartIfExists(i)?.clear();
       boundLoopMasks.delete(i);
       el.querySelector('[data-role="num"]').value = '0';
@@ -1557,6 +1658,10 @@ function bindEvents() {
       const mask = readLoopMask(i);
       boundLoopMasks.set(i, mask);
       sessionChannels.add(i);
+      clearPendingShaftRatio(i);
+      shaftRatioByChannel.delete(i);
+      shaftRatioQueried.delete(i);
+      shaftRatioNotice.delete(i);
       send({
         type: 'bind',
         channelId: i,
@@ -1579,6 +1684,10 @@ function bindEvents() {
      */
     r('motor').onchange = () => {
       initPidPanel(i);
+      clearPendingShaftRatio(i);
+      shaftRatioByChannel.delete(i);
+      shaftRatioQueried.delete(i);
+      shaftRatioNotice.delete(i);
       renderChannel(i);
     };
 
@@ -1652,6 +1761,12 @@ function bindEvents() {
       if (event.key !== 'Enter' || !canControlChannel(i) || setpointPrograms.has(i)) return;
       event.preventDefault();
       num.onchange();
+    };
+    r('shaftRatioApply').onclick = () => applyShaftRatio(i);
+    r('shaftRatio').onkeydown = event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      applyShaftRatio(i);
     };
 
     r('enable').onclick = () => {
@@ -1811,8 +1926,11 @@ ws.onclose = () => {
   serverSupportsLoop = false;
   serverSupportsPositionStep = false;
   serverSupportsStepTolerance = false;
+  serverSupportsShaftRatio = false;
   firmwareSupportsPositionStep = false;
   firmwareSupportsShaftPosition = false;
+  firmwareSupportsShaftRatio = false;
+  clearShaftRatioState();
   firmwareSupportsPositionReady = false;
   firmwareSupportsStepTolerance = false;
   firmwareSupportsSpeedRamp = false;
@@ -1893,6 +2011,7 @@ ws.onmessage = (ev) => {
       serverSupportsLoop = msg.capabilities?.includes('setLoop') === true;
       serverSupportsPositionStep = msg.capabilities?.includes('positionStep') === true;
       serverSupportsStepTolerance = msg.capabilities?.includes('positionStepTolerance') === true;
+      serverSupportsShaftRatio = msg.capabilities?.includes('shaftRatio') === true;
       if (!serverSupportsReset) {
         channelResetError = '后台版本过旧 · 请重启上位机服务';
         showRegistryMsg(channelResetError, true);
@@ -1936,6 +2055,8 @@ ws.onmessage = (ev) => {
       firmwareSupportsLoop = false;
       firmwareSupportsPositionStep = false;
       firmwareSupportsShaftPosition = false;
+      firmwareSupportsShaftRatio = false;
+      clearShaftRatioState();
       firmwareSupportsPositionReady = false;
       firmwareSupportsStepTolerance = false;
       firmwareSupportsSpeedRamp = false;
@@ -1964,17 +2085,22 @@ ws.onmessage = (ev) => {
       const d = msg.data;
       const versionChanged = firmwareVersion !== d.fwVersion;
       boardLabel = boardLabelFromFlags(d.boardFlags);
+      const shaftRatioCapable = !!d.shaftRatioCapable;
+      const shaftRatioChanged = firmwareSupportsShaftRatio !== shaftRatioCapable;
       const capabilitiesChanged = firmwareSupportsPositionStep !== !!(d.boardFlags & 0x02) ||
         firmwareSupportsShaftPosition !== !!(d.boardFlags & 0x04) ||
         firmwareSupportsPositionReady !== !!(d.boardFlags & 0x08) ||
         firmwareSupportsSpeedRamp !== !!(d.boardFlags & 0x10) ||
-        firmwareSupportsStepTolerance !== !!(d.boardFlags & 0x80);
+        firmwareSupportsStepTolerance !== !!(d.boardFlags & 0x80) ||
+        shaftRatioChanged;
       firmwareVersion = d.fwVersion;
       firmwareSupportsPositionStep = !!(d.boardFlags & 0x02);
       firmwareSupportsShaftPosition = !!(d.boardFlags & 0x04);
       firmwareSupportsPositionReady = !!(d.boardFlags & 0x08);
       firmwareSupportsStepTolerance = !!(d.boardFlags & 0x80);
       firmwareSupportsSpeedRamp = !!(d.boardFlags & 0x10);
+      firmwareSupportsShaftRatio = shaftRatioCapable;
+      if (shaftRatioChanged) clearShaftRatioState();
       const [major, minor] = String(d.fwVersion).split('.').map(Number);
       const supported = major > 1 || (major === 1 && minor >= 5);
       const changed = versionChanged || capabilitiesChanged || firmwareSupportsLoop !== supported || !boardOnline;
@@ -2108,6 +2234,10 @@ ws.onmessage = (ev) => {
       if (d.result === MBResult.OK) {
         clearPendingLoop(d.channelId);
         sessionChannels.delete(d.channelId);
+        clearPendingShaftRatio(d.channelId);
+        shaftRatioByChannel.delete(d.channelId);
+        shaftRatioQueried.delete(d.channelId);
+        shaftRatioNotice.delete(d.channelId);
         boundLoopMasks.delete(d.channelId);
         telemetryByChannel.delete(d.channelId);
         getChartIfExists(d.channelId)?.clear();
@@ -2155,6 +2285,27 @@ ws.onmessage = (ev) => {
       break;
     }
 
+    case 'shaftRatioAck': {
+      const d = msg.data;
+      const el = ch(d.channelId);
+      const hadPending = pendingShaftRatio.has(d.channelId);
+      clearPendingShaftRatio(d.channelId);
+      if (d.result === MBResult.OK && validShaftRatio(d.ratio)) {
+        shaftRatioByChannel.set(d.channelId, d.ratio);
+        shaftRatioQueried.add(d.channelId);
+        shaftRatioNotice.set(d.channelId, { text: hadPending
+          ? `已应用轴比 ${formatShaftRatio(d.ratio)}:1（转子 : 输出轴）`
+          : `当前轴比 ${formatShaftRatio(d.ratio)}:1（转子 : 输出轴）`, error: false });
+        const input = el?.querySelector('[data-role="shaftRatio"]');
+        if (input) input.value = formatShaftRatio(d.ratio);
+      } else {
+        if (!hadPending) shaftRatioQueried.delete(d.channelId);
+        shaftRatioNotice.set(d.channelId, { text: `轴比配置失败：${MBResultText[d.result] ?? d.result}`, error: true });
+      }
+      if (el) renderChannel(d.channelId);
+      break;
+    }
+
     case 'positionStepAck': {
       channelCalculators.get(msg.data.channelId)?.positionAck(msg.data);
       break;
@@ -2168,6 +2319,10 @@ ws.onmessage = (ev) => {
         const previous = telemetryByChannel.get(it.channelId);
         const first = !previous;
         telemetryByChannel.set(it.channelId, { ...it, receivedAt: performance.now() });
+        if (firmwareSupportsShaftRatio && serverSupportsShaftRatio && !shaftRatioQueried.has(it.channelId)) {
+          shaftRatioQueried.add(it.channelId);
+          send({ type: 'queryShaftRatio', channelId: it.channelId });
+        }
         if (!it.online) {
           cancelPidResume(it.channelId);
           stopProgram(it.channelId, '电机离线 · 自动重连中，恢复后请手动使能');

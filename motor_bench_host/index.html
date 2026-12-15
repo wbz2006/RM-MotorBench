@@ -341,6 +341,11 @@
           <div class="loop-card">
             <div class="subsection-heading"><span>闭环配置</span><span>CONTROL LOOP</span></div>
             <div class="loop-fishbone" data-role="loopPicker"></div>
+            <div class="shaft-ratio">
+              <label>轴比（转子 : 输出轴）<input data-role="shaftRatio" type="number" min="0.01" max="10000" step="any" value="1" disabled /></label>
+              <button data-role="shaftRatioApply" class="ghost" disabled>应用轴比</button>
+              <span class="hint" data-role="shaftRatioMsg" role="status"></span>
+            </div>
             <p class="hint error" data-role="loopStatus" role="status" hidden></p>
             <details class="context-help"><summary>如何选择闭环与 PID？</summary><p>左键点击节点切换闭环，右键点击节点选择要整定的 PID。位置环会联动速度环；达妙电机的电流环由电调内部控制。</p><p>修改 PID 会请求本通道停机并清零目标。「应用到电机」收到成功回执后，会自动以零目标使能。「恢复默认值」只填表，仍需点击应用。</p></details>
 

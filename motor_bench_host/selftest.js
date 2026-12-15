@@ -191,6 +191,27 @@ check('shaft ratio ack rejects truncated payload', parseShaftRatioAck(Buffer.all
 const badRatioAck = Buffer.alloc(6); badRatioAck.writeFloatLE(NaN, 2);
 check('shaft ratio ack rejects non-finite ratio', parseShaftRatioAck(badRatioAck) === null);
 check('motor running result is mapped', MBResult.MOTOR_RUNNING === 10 && /停止/.test(MBResultText[MBResult.MOTOR_RUNNING]));
+{
+  const srv = readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+  check('server advertises shaft ratio capability', /'shaftRatio'/.test(srv) && /const capabilities =/.test(srv));
+  check('server forwards shaft ratio set and query commands',
+    /case 'setShaftRatio'/.test(srv) && /buildSetShaftRatio/.test(srv) &&
+    /case 'queryShaftRatio'/.test(srv) && /buildQueryShaftRatio/.test(srv));
+  check('server parses and broadcasts shaft ratio acknowledgements',
+    /FrameType\.SHAFT_RATIO_ACK/.test(srv) && /parseShaftRatioAck/.test(srv) && /type: 'shaftRatioAck'/.test(srv));
+}
+try {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('./ui.js', import.meta.url), 'utf8');
+  check('channel card provides shaft ratio input and apply control',
+    /data-role="shaftRatio"/.test(html) && /data-role="shaftRatioApply"/.test(html) && /data-role="shaftRatioMsg"/.test(html));
+  check('ui configures and queries shaft ratio with capability fallback',
+    /firmwareSupportsShaftRatio\s*=/.test(ui) && /shaftRatioCapable/.test(ui) &&
+    /type: 'setShaftRatio'/.test(ui) && /type: 'queryShaftRatio'/.test(ui) &&
+    /case 'shaftRatioAck'/.test(ui));
+  check('loader position test uses configured channel shaft ratio',
+    /const builtInRatio = channelShaftRatio\(i\);/.test(ui));
+} catch { console.log('  SKIP  index.html / ui.js not reachable'); }
 
 const tmFrame = buildTelemetry(
   [

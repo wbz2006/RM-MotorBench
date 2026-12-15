@@ -297,6 +297,11 @@ button.motor-remove:hover:not(:disabled) { color: var(--danger); background: var
 .subsection-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; font-size: 10px; color: var(--text-dim); }
 .subsection-heading span:last-child { font: 9px var(--mono); letter-spacing: 1px; color: var(--muted); }
 .loop-fishbone { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 9px; padding: 2px 0 5px; }
+.shaft-ratio { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 8px; font-size: 10px; color: var(--text-dim); }
+.shaft-ratio label { display: flex; align-items: center; gap: 6px; }
+.shaft-ratio input { width: 6.5em; min-height: 28px; padding: 3px 6px; font-size: 10px; }
+.shaft-ratio button { min-height: 28px; font-size: 10px; padding: 3px 9px; }
+.shaft-ratio .hint { margin: 0; }
 .fb-src, .fb-dst { flex: none; font-size: 10px; color: var(--muted); padding: 5px; }
 .fb-spine { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; gap: 12px; }
 .fb-node { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 67px; min-height: 47px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 3px; background: var(--panel-3); color: var(--muted); }
