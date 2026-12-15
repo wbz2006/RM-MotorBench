@@ -34,10 +34,20 @@ HAL_StatusTypeDef HAL_CAN_ConfigFilter(CAN_HandleTypeDef *handle, CAN_FilterType
     if (legacy->FilterBank < base || legacy->FilterBank - base >= handle->Init.StdFiltersNbr)
         return HAL_ERROR;
     filter.FilterIndex = legacy->FilterBank - base;
-    filter.FilterType = FDCAN_FILTER_DUAL;
     filter.FilterConfig = !legacy->FilterActivation ? FDCAN_FILTER_DISABLE :
         legacy->FilterFIFOAssignment == CAN_RX_FIFO0 ? FDCAN_FILTER_TO_RXFIFO0 : FDCAN_FILTER_TO_RXFIFO1;
-    filter.FilterID1 = filter.FilterID2 = (legacy->FilterIdLow >> 5) & 0x7ffu;
+    if (legacy->FilterMode == CAN_FILTERMODE_IDMASK && legacy->FilterScale == CAN_FILTERSCALE_32BIT)
+    {
+        /* Classic mask filter: FilterID1 = pattern, FilterID2 = mask. */
+        filter.FilterType = FDCAN_FILTER_MASK;
+        filter.FilterID1 = (legacy->FilterIdHigh >> 5) & 0x7ffu;
+        filter.FilterID2 = (legacy->FilterMaskIdHigh >> 5) & 0x7ffu;
+    }
+    else
+    {
+        filter.FilterType = FDCAN_FILTER_DUAL;
+        filter.FilterID1 = filter.FilterID2 = (legacy->FilterIdLow >> 5) & 0x7ffu;
+    }
     return HAL_FDCAN_ConfigFilter(handle, &filter);
 }
 

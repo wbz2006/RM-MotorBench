@@ -12,6 +12,8 @@ static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
 static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自增
 static uint32_t can_tx_started[2][3];
 static uint8_t can_tx_tracked[2];
+static uint8_t can_started;
+static void CANServiceInit(void);
 
 static void CANExpireTx(CAN_HandleTypeDef *handle)
 {
@@ -91,6 +93,66 @@ static void CANReleaseFilter(CAN_HandleTypeDef *handle, uint8_t bank)
     HAL_CAN_ConfigFilter(handle, &f);
 
     *CANFilterMaskPtr(handle) &= ~(1u << (bank - CANFilterBankBase(handle)));
+}
+
+typedef struct
+{
+    uint8_t active;
+    uint8_t bank;
+    CAN_ScanRxCallback callback;
+} CAN_ScanFilter;
+
+static CAN_ScanFilter can_scan_filter[2];
+
+uint8_t CANStartScanFilter(CAN_HandleTypeDef *can_handle, CAN_ScanRxCallback callback)
+{
+    if (!callback || (can_handle != &hcan1 && can_handle != &hcan2))
+        return 0;
+    if (!can_started)
+    {
+        CANServiceInit();
+        can_started = 1;
+    }
+    uint8_t bus = can_handle == &hcan1 ? 0u : 1u;
+    if (can_scan_filter[bus].active)
+        return 0;
+
+    uint16_t *mask = CANFilterMaskPtr(can_handle);
+    uint8_t slot = 0;
+    while (slot < CAN_FILTER_BANK_TOTAL && (*mask & (1u << slot)))
+        slot++;
+    if (slot >= CAN_FILTER_BANK_TOTAL)
+        return 0;
+    *mask |= (uint16_t)(1u << slot);
+
+    CAN_FilterTypeDef f = {0};
+    f.FilterMode = CAN_FILTERMODE_IDMASK;
+    f.FilterScale = CAN_FILTERSCALE_32BIT;
+    f.FilterFIFOAssignment = CAN_RX_FIFO0;
+    f.SlaveStartFilterBank = 14;
+    f.FilterIdHigh = 0;
+    f.FilterIdLow = 0;
+    f.FilterMaskIdHigh = 0;
+    f.FilterMaskIdLow = 0;
+    f.FilterBank = (uint8_t)(CANFilterBankBase(can_handle) + slot);
+    f.FilterActivation = CAN_FILTER_ENABLE;
+    HAL_CAN_ConfigFilter(can_handle, &f);
+
+    can_scan_filter[bus].active = 1;
+    can_scan_filter[bus].bank = f.FilterBank;
+    can_scan_filter[bus].callback = callback;
+    return 1;
+}
+
+void CANStopScanFilter(CAN_HandleTypeDef *can_handle)
+{
+    if (can_handle != &hcan1 && can_handle != &hcan2)
+        return;
+    uint8_t bus = can_handle == &hcan1 ? 0u : 1u;
+    if (!can_scan_filter[bus].active)
+        return;
+    CANReleaseFilter(can_handle, can_scan_filter[bus].bank);
+    memset(&can_scan_filter[bus], 0, sizeof(can_scan_filter[bus]));
 }
 
 /**
@@ -186,9 +248,10 @@ static void CANServiceInit()
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
 {
-    if (!idx)
+    if (!can_started)
     {
-        CANServiceInit(); // 第一次注册,先进行硬件初始化
+        CANServiceInit(); // 第一次注册或首次扫描,先进行硬件初始化
+        can_started = 1;
     }
 
     /*
@@ -303,6 +366,12 @@ static void CANFIFOxCallback(CAN_HandleTypeDef *_hcan, uint32_t fifox)
     uint8_t can_rx_buff[8];    
     
     HAL_CAN_GetRxMessage(_hcan, fifox, &rxconf, can_rx_buff); // 从FIFO中获取数据
+    if ((_hcan == &hcan1 || _hcan == &hcan2) && rxconf.IDE == CAN_ID_STD && rxconf.RTR == CAN_RTR_DATA)
+    {
+        CAN_ScanFilter *scan = &can_scan_filter[_hcan == &hcan1 ? 0 : 1];
+        if (scan->active && scan->callback)
+            scan->callback(_hcan, rxconf.StdId, (uint8_t)rxconf.DLC, can_rx_buff);
+    }
     for (size_t i = 0; i < idx; ++i)
     { // 两者相等说明这是要找的实例
         if (_hcan == can_instance[i]->can_handle && rxconf.StdId == can_instance[i]->rx_id)

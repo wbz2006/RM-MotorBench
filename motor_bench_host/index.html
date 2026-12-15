@@ -143,6 +143,28 @@
             <span class="id-input"><span class="id-prefix">0x</span><input id="addRxId" type="text" value="" placeholder="302" autocomplete="off" spellcheck="false" aria-label="反馈 ID 十六进制" /></span>
           </label>
           <p id="addIdHelp" class="registry-form-note">CAN 总线按实际接线选择，电调 ID 与电调上的设置一致。</p>
+          <div class="dm-scan" id="dmScanBox" role="group" aria-label="达妙主动扫描">
+            <div class="dm-scan-heading"><strong>扫描达妙电机</strong><span>只读查询 Master 寄存器 · 型号仍需手动选择 · 不会添加或使能电机</span></div>
+            <div class="dm-scan-controls">
+              <label>起始 ID <input id="dmScanFirst" type="number" min="1" max="15" step="1" value="1" /></label>
+              <label>结束 ID <input id="dmScanLast" type="number" min="1" max="15" step="1" value="15" /></label>
+              <button id="dmScanStart" class="ghost" type="button" disabled>扫描所选总线</button>
+              <button id="dmScanCancel" class="ghost" type="button" disabled>取消扫描</button>
+            </div>
+            <p id="dmScanStatus" class="hint dm-scan-status" role="status" aria-live="polite">连接控制板后可在空闲时扫描。</p>
+            <ul id="dmScanResults" class="dm-scan-results" aria-label="达妙扫描结果"></ul>
+          </div>
+          <div class="dm-scan dm-address" id="dmAddressBox" role="group" aria-label="修改达妙临时地址">
+            <div class="dm-scan-heading"><strong>修改达妙临时地址（RAM）</strong><span>仅临时地址，不保存 Flash · 先停驱再写入并读回校验 · 不自动改回</span></div>
+            <div class="dm-scan-controls">
+              <label>原 ID <input id="dmAddressOld" type="number" min="1" max="15" step="1" value="1" /></label>
+              <label>新 ID <input id="dmAddressNew" type="number" min="1" max="15" step="1" value="2" /></label>
+              <button id="dmAddressStart" class="ghost" type="button" disabled>修改并校验</button>
+              <button id="dmAddressCancel" class="ghost" type="button" disabled>取消</button>
+            </div>
+            <p id="dmAddressStatus" class="hint dm-scan-status" role="status" aria-live="polite" data-dm-address>连接控制板后可在空闲时修改临时 ID。</p>
+            <p id="dmAddressResult" class="hint dm-address-result" role="status" aria-live="polite" data-dm-address-result></p>
+          </div>
           <div class="registry-form-actions"><button id="cancelAddMotor" class="ghost">取消</button><button id="addMotor" class="primary">添加电机</button></div>
           <span id="addMsg" class="hint" role="status" aria-live="polite"></span>
         </div>

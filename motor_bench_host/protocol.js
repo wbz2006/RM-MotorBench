@@ -41,6 +41,10 @@ export const FrameType = {
   MOTOR_UNBIND: 0x0c,
   LOOP_SET: 0x0d,
   POSITION_STEP: 0x0e,
+  DM_SCAN_START: 0x13,
+  DM_SCAN_CANCEL: 0x14,
+  DM_ADDRESS_SET: 0x15,
+  DM_ADDRESS_CANCEL: 0x16,
   TELEMETRY: 0x81,
   INVENTORY_REPORT: 0x82,
   MOTOR_ADD_ACK: 0x8a,
@@ -49,6 +53,8 @@ export const FrameType = {
   UNBIND_ACK: 0x8d,
   LOOP_SET_ACK: 0x8e,
   POSITION_STEP_ACK: 0x8f,
+  DM_SCAN_REPORT: 0x92,
+  DM_ADDRESS_REPORT: 0x93,
 };
 
 /** 电机种类,需与固件 MB_MotorKind_e 一致 */
@@ -475,6 +481,167 @@ export function parseInventory(payload) {
   return { count, items };
 }
 
+/* ---------------- 达妙主动扫描 ---------------- */
+
+export const DM_SCAN_ID_MIN = 1;
+export const DM_SCAN_ID_MAX = 15;
+export const DmScanState = {
+  RUNNING: 1,
+  FOUND: 2,
+  DONE: 3,
+  CANCELED: 4,
+  ERROR: 5,
+};
+
+/** 构造达妙主动扫描请求(负载 3 字节:总线 1/2、起始与结束设备 ID 1..15) */
+export function buildDmScanStart(canBus, firstId = DM_SCAN_ID_MIN, lastId = DM_SCAN_ID_MAX) {
+  if (canBus !== 1 && canBus !== 2) throw new RangeError('canBus must be 1 or 2');
+  if (!Number.isInteger(firstId) || !Number.isInteger(lastId)
+      || firstId < DM_SCAN_ID_MIN || lastId > DM_SCAN_ID_MAX || firstId > lastId) {
+    throw new RangeError(`DM scan ID range must be ${DM_SCAN_ID_MIN}..${DM_SCAN_ID_MAX} with first <= last`);
+  }
+  return buildFrame(FrameType.DM_SCAN_START, Buffer.from([canBus, firstId, lastId]));
+}
+
+/** 构造取消达妙扫描请求(空负载) */
+export function buildDmScanCancel() {
+  return buildFrame(FrameType.DM_SCAN_CANCEL, Buffer.alloc(0));
+}
+
+/**
+ * 解析达妙主动扫描报告(12 字节)。
+ * 布局:result(1) state(1) bus(1) first(1) last(1) current(1) foundCount(1)
+ *       masterId(2 LE) replyId(2 LE) dlc(1)
+ */
+export function parseDmScanReport(payload) {
+  if (!Buffer.isBuffer(payload) || payload.length !== 12) return null;
+  const result = payload[0];
+  const state = payload[1];
+  const bus = payload[2];
+  const firstId = payload[3];
+  const lastId = payload[4];
+  const currentId = payload[5];
+  const foundCount = payload[6];
+  const masterId = payload.readUInt16LE(7);
+  const replyId = payload.readUInt16LE(9);
+  const dlc = payload[11];
+  if (bus > 2) return null;
+  if (!Object.values(DmScanState).includes(state)) return null;
+  if (firstId > DM_SCAN_ID_MAX || lastId > DM_SCAN_ID_MAX || currentId > DM_SCAN_ID_MAX) return null;
+  if (foundCount > DM_SCAN_ID_MAX) return null;
+  if (masterId > 0x7ff || replyId > 0x7ff) return null;
+  if (![0, 4, 8].includes(dlc)) return null;
+  return { result, state, bus, firstId, lastId, currentId, foundCount, masterId, replyId, dlc };
+}
+
+/* ---------------- 达妙临时地址变更(RAM) ---------------- */
+
+export const DM_ADDRESS_ID_MIN = 1;
+export const DM_ADDRESS_ID_MAX = 15;
+export const DmAddressState = {
+  CHECKING: 1,
+  VERIFIED: 2,
+  CANCELED: 3,
+  ERROR: 4,
+};
+export const DmAddressStage = {
+  SOURCE: 1,
+  TARGET: 2,
+  DISABLE: 3,
+  WRITE: 4,
+  VERIFY: 5,
+};
+export const DmAddressDetail = {
+  NONE: 0,
+  SOURCE_NO_REPLY: 1,
+  MASTER_CONFLICT: 2,
+  TARGET_IN_USE: 3,
+  DISABLE_UNCONFIRMED: 4,
+  WRITE_FAILED: 5,
+  WRITE_UNCONFIRMED: 6,
+  VERIFY_FAILED: 7,
+  STATE_CHANGED: 8,
+  TX_FAILED: 9,
+  CANCELED: 10,
+  CANCELED_VERIFY_ID: 11,
+};
+
+/** 构造临时修改达妙设备 ID 请求(3 字节:总线 1/2、原 ID、新 ID 1..15 且不同) */
+export function buildDmAddressSet(canBus, oldId, newId) {
+  if (canBus !== 1 && canBus !== 2) throw new RangeError('canBus must be 1 or 2');
+  if (!Number.isInteger(oldId) || !Number.isInteger(newId)
+      || oldId < DM_ADDRESS_ID_MIN || oldId > DM_ADDRESS_ID_MAX
+      || newId < DM_ADDRESS_ID_MIN || newId > DM_ADDRESS_ID_MAX || oldId === newId) {
+    throw new RangeError(`DM address IDs must be ${DM_ADDRESS_ID_MIN}..${DM_ADDRESS_ID_MAX} and differ`);
+  }
+  return buildFrame(FrameType.DM_ADDRESS_SET, Buffer.from([canBus, oldId, newId]));
+}
+
+/** 构造取消达妙地址变更请求(空负载) */
+export function buildDmAddressCancel() {
+  return buildFrame(FrameType.DM_ADDRESS_CANCEL, Buffer.alloc(0));
+}
+
+/**
+ * 解析达妙临时地址变更报告(12 字节)。
+ * 布局:result(1) state(1) detail(1) stage(1) bus(1) old(1) new(1) reserved(1)
+ *       masterId(2 LE) replyId(2 LE)
+ */
+export function parseDmAddressReport(payload) {
+  if (!Buffer.isBuffer(payload) || payload.length !== 12) return null;
+  const result = payload[0];
+  const state = payload[1];
+  const detail = payload[2];
+  const stage = payload[3];
+  const bus = payload[4];
+  const oldId = payload[5];
+  const newId = payload[6];
+  const masterId = payload.readUInt16LE(8);
+  const replyId = payload.readUInt16LE(10);
+  if (!Object.values(DmAddressState).includes(state)) return null;
+  if (!Object.values(DmAddressDetail).includes(detail)) return null;
+  if (stage < 0 || stage > DmAddressStage.VERIFY) return null;
+  if (bus > 2) return null;
+  if (oldId > DM_ADDRESS_ID_MAX || newId > DM_ADDRESS_ID_MAX) return null;
+  if (state === DmAddressState.CHECKING || state === DmAddressState.VERIFIED) {
+    if (bus < 1 || oldId < DM_ADDRESS_ID_MIN || newId < DM_ADDRESS_ID_MIN || oldId === newId) return null;
+  }
+  if (state === DmAddressState.CANCELED && bus === 0
+      && (oldId !== 0 || newId !== 0 || stage !== 0)) return null;
+  if (masterId > 0x7ff || replyId > 0x7ff) return null;
+  return { result, state, detail, stage, bus, oldId, newId, masterId, replyId };
+}
+
+/** 失败/取消原因 → 恢复路径提示；不自动重试或自动改回。 */
+export function describeDmAddressDetail(detail) {
+  switch (detail) {
+    case DmAddressDetail.SOURCE_NO_REPLY:
+      return '未找到原 ID 的达妙电机：检查原 ID、CAN 总线、供电与接线后重试，尚未写入。';
+    case DmAddressDetail.MASTER_CONFLICT:
+      return '原 ID 电机的 Master 配置异常（0x7FF 或应答帧与 Master 不一致），未写入；请先修正 Master ID 或重新扫描。';
+    case DmAddressDetail.TARGET_IN_USE:
+      return '目标 ID 已有达妙电机应答，未写入；请换一个目标 ID 或重新扫描确认。';
+    case DmAddressDetail.DISABLE_UNCONFIRMED:
+      return '停驱确认超时，未写入；请确认电机已停止且未被使能后重试。';
+    case DmAddressDetail.WRITE_FAILED:
+      return '地址写入帧发送失败，未写入；检查总线后重试。';
+    case DmAddressDetail.WRITE_UNCONFIRMED:
+      return '地址写入帧未确认发送，实际 ID 未知；请重新扫描确认实际 ID，必要时以“原 ID=实际ID、新 ID=原 ID”改回。';
+    case DmAddressDetail.VERIFY_FAILED:
+      return '新地址读回校验失败，实际 ID 未知；请重新扫描确认实际 ID，必要时改回原 ID。';
+    case DmAddressDetail.STATE_CHANGED:
+      return '流程中检测到通道使能或状态变化，已中止；请先停止电机，再重新扫描确认实际 ID 后重试。';
+    case DmAddressDetail.TX_FAILED:
+      return 'CAN 发送失败，流程未完成；请重新扫描确认实际 ID 后重试。';
+    case DmAddressDetail.CANCELED:
+      return '写入前已取消，原设备 ID 未改变。';
+    case DmAddressDetail.CANCELED_VERIFY_ID:
+      return '地址写入后、校验完成前取消，实际 ID 未知；请重新扫描确认实际 ID，必要时改回原 ID。';
+    default:
+      return '';
+  }
+}
+
 /** 板端返回码,需与固件 MB_Result_e 一致 */
 export const MBResult = {
   OK: 0,
@@ -487,6 +654,8 @@ export const MBResult = {
   POSITION_BUSY: 7,
   FEEDBACK_UNAVAILABLE: 8,
   POSITION_RANGE: 9,
+  BUSY: 11,
+  DM_ADDRESS: 12,
 };
 
 /** 返回码 → 给人看的原因(直接用于界面提示) */
@@ -503,6 +672,8 @@ export const MBResultText = {
   [MBResult.POSITION_BUSY]: '上一位置目标尚未到位（输出轴误差超过 1°），请检查位置/速度 PID 和负载',
   [MBResult.FEEDBACK_UNAVAILABLE]: '板端位置反馈离线或无效，请检查 CAN 连接与电机反馈',
   [MBResult.POSITION_RANGE]: '相对本次零点的累计目标超出范围，或超过电调实际位置量程',
+  [MBResult.BUSY]: '操作忙：请先停止使能中的电机，或等待当前扫描/地址变更完成',
+  [MBResult.DM_ADDRESS]: '达妙临时地址变更失败',
 };
 
 /**

@@ -35,6 +35,12 @@ import {
   buildHeartbeat,
   buildQuery,
   buildInventoryQuery,
+  buildDmScanStart,
+  buildDmScanCancel,
+  parseDmScanReport,
+  buildDmAddressSet,
+  buildDmAddressCancel,
+  parseDmAddressReport,
   buildMotorAdd,
   buildMotorRemove,
   buildUnbind,
@@ -223,13 +229,33 @@ function handleCommand(cmd) {
     case 'query':
       writeToSerial(buildQuery());
       break;
+    case 'dmScanStart':
+      try {
+        writeToSerial(buildDmScanStart(cmd.canBus, cmd.firstId, cmd.lastId));
+      } catch (error) {
+        broadcast({ type: 'error', message: error.message });
+      }
+      break;
+    case 'dmScanCancel':
+      writeToSerial(buildDmScanCancel());
+      break;
+    case 'dmAddressSet':
+      try {
+        writeToSerial(buildDmAddressSet(cmd.canBus, cmd.oldId, cmd.newId));
+      } catch (error) {
+        broadcast({ type: 'error', message: error.message });
+      }
+      break;
+    case 'dmAddressCancel':
+      writeToSerial(buildDmAddressCancel());
+      break;
     default:
       broadcast({ type: 'error', message: `未知指令: ${cmd.type}` });
   }
 }
 
 wss.on('connection', (ws) => {
-  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance'];
+  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance', 'dmScan', 'dmAddress'];
   capabilities.push('wifiTcp');
   broadcast({ type: 'clients', count: wss.clients.size });
   ws.send(JSON.stringify({ type: 'hello', protocol: 'motor-bench/1.0', capabilities }));
@@ -473,6 +499,12 @@ async function openSerial(portPath, baud) {
         } else if (fr.type === FrameType.POSITION_STEP_ACK) {
           const ack = parsePositionStepAck(fr.payload);
           if (ack) broadcast({ type: 'positionStepAck', data: ack });
+        } else if (fr.type === FrameType.DM_SCAN_REPORT) {
+          const report = parseDmScanReport(fr.payload);
+          if (report) broadcast({ type: 'dmScanReport', data: report });
+        } else if (fr.type === FrameType.DM_ADDRESS_REPORT) {
+          const report = parseDmAddressReport(fr.payload);
+          if (report) broadcast({ type: 'dmAddressReport', data: report });
         }
       }
       });

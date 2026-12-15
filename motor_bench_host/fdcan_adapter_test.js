@@ -75,6 +75,17 @@ int main(void) {
     filter.FilterActivation=0;
     assert(HAL_CAN_ConfigFilter(&hcan2,&filter)==HAL_OK && filters[1][0].FilterConfig==FDCAN_FILTER_DISABLE);
     assert(filters[0][0].FilterID1==0x302); // independent pools
+    CAN_FilterTypeDef mask={.FilterBank=5,.FilterMode=CAN_FILTERMODE_IDMASK,.FilterScale=CAN_FILTERSCALE_32BIT,
+        .FilterFIFOAssignment=CAN_RX_FIFO0,.FilterIdHigh=0,.FilterMaskIdHigh=0,.FilterActivation=1};
+    assert(HAL_CAN_ConfigFilter(&hcan1,&mask)==HAL_OK);
+    assert(filters[0][5].FilterType==FDCAN_FILTER_MASK && filters[0][5].FilterID1==0 && filters[0][5].FilterID2==0);
+    mask.FilterBank=14; mask.FilterIdHigh=0x123u<<5; mask.FilterMaskIdHigh=0x7ffu<<5;
+    mask.FilterFIFOAssignment=CAN_RX_FIFO1;
+    assert(HAL_CAN_ConfigFilter(&hcan2,&mask)==HAL_OK);
+    assert(filters[1][0].FilterType==FDCAN_FILTER_MASK && filters[1][0].FilterID1==0x123 && filters[1][0].FilterID2==0x7ff
+        && filters[1][0].FilterConfig==FDCAN_FILTER_TO_RXFIFO1);
+    mask.FilterActivation=0;
+    assert(HAL_CAN_ConfigFilter(&hcan2,&mask)==HAL_OK && filters[1][0].FilterConfig==FDCAN_FILTER_DISABLE);
     assert(HAL_CAN_ActivateNotification(&hcan2,CAN_IT_RX_FIFO0_MSG_PENDING)==HAL_OK);
     assert(notifications[1] & FDCAN_IT_BUS_OFF);
     CAN_TxHeaderTypeDef tx={.StdId=0x200,.IDE=CAN_ID_STD,.RTR=CAN_RTR_DATA,.DLC=8};
@@ -125,7 +136,7 @@ int main(void) {
   execFileSync('gcc', ['-std=gnu11', '-DSTM32H723xx', '-DUSE_HAL_DRIVER', '-O1', '-Wno-pointer-to-int-cast', '-Wno-int-to-pointer-cast',
     ...includes, path.join(tmp, 'test.c'), path.join(root, 'bsp/can/bsp_can_hal.c'), '-o', exe], { env, stdio: 'pipe' });
   execFileSync(exe, [], { env, stdio: 'pipe', timeout: 5000 });
-  console.log('PASS MC02 adapter with actual H723 HAL types: independent/reusable filters, classic frames, TX masks/errors/abort, invalid RX buffer safety, FIFO draining and bus-off recovery');
+  console.log('PASS MC02 adapter with actual H723 HAL types: independent/reusable dual+mask filters, classic frames, TX masks/errors/abort, invalid RX buffer safety, FIFO draining and bus-off recovery');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
