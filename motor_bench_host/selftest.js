@@ -28,6 +28,13 @@ import {
   buildPidQuery,
   buildUnbind,
   parseUnbindAck,
+  buildSetShaftRatio,
+  buildQueryShaftRatio,
+  parseShaftRatioAck,
+  defaultShaftRatio,
+  validShaftRatio,
+  SHAFT_RATIO_MIN,
+  SHAFT_RATIO_MAX,
   parsePidReport,
   parsePidSetAck,
   PidLoop,
@@ -148,6 +155,42 @@ check('inventory count 4', ack.inventoryCount === 4, `got ${ack.inventoryCount}`
 check('any motor online', ack.anyMotorOnline === true);
 check('uptime 298s', ack.uptimeS === 298, `got ${ack.uptimeS}`);
 check('seq 1', ack.seq === 1, `got ${ack.seq}`);
+check('old heartbeat has no shaft ratio capability', ack.shaftRatioCapable === false);
+
+const ratioHeartbeatFrame = buildHeartbeatAck({ fwMajor: 1, fwMinor: 28, inventory: 2, flags: 0x3f, uptime: 7, seq: 9, cap2: 0x01 });
+const ratioHeartbeatFrames = new FrameParser().push(ratioHeartbeatFrame);
+check('extended heartbeat payload is nine bytes and full frame fourteen', ratioHeartbeatFrame[2] === 9 && ratioHeartbeatFrame.length === 14);
+const ratioHeartbeat = parseHeartbeatAck(ratioHeartbeatFrames[0].payload);
+check('extended heartbeat advertises shaft ratio capability', ratioHeartbeat.shaftRatioCapable === true && ratioHeartbeat.fwVersion === '1.28');
+check('extended heartbeat preserves legacy fields', ratioHeartbeat.inventoryCount === 2 && ratioHeartbeat.boardFlags === 0x3f && ratioHeartbeat.uptimeS === 7 && ratioHeartbeat.seq === 9);
+check('unrelated cap2 bits do not claim shaft ratio', parseHeartbeatAck(new FrameParser().push(buildHeartbeatAck({ cap2: 0x02 }))[0].payload).shaftRatioCapable === false);
+
+console.log('\n== 4b. shaft ratio protocol ==');
+check('default shaft ratios retain legacy firmware behavior', defaultShaftRatio(MotorKind.M2006) === 36 && defaultShaftRatio(MotorKind.M3508) === 19 && defaultShaftRatio(MotorKind.GM6020) === 1 && defaultShaftRatio(MotorKind.DM) === 1 && defaultShaftRatio(MotorKind.DM8009P) === 1 && defaultShaftRatio(MotorKind.LK) === 1 && defaultShaftRatio(MotorKind.HT) === 1);
+check('ratio bounds accept 268 and 19', validShaftRatio(268) && validShaftRatio(19) && validShaftRatio(SHAFT_RATIO_MIN) && validShaftRatio(SHAFT_RATIO_MAX));
+check('ratio bounds reject zero, negative, NaN and Infinity', !validShaftRatio(0) && !validShaftRatio(-19) && !validShaftRatio(NaN) && !validShaftRatio(Infinity) && !validShaftRatio(SHAFT_RATIO_MAX * 2));
+const ratioSet = buildSetShaftRatio(2, 268);
+const ratioSetFrames = new FrameParser().push(ratioSet);
+check('shaft ratio set frame encodes channel and float LE', ratioSetFrames.length === 1 && ratioSetFrames[0].type === FrameType.SHAFT_RATIO_SET && ratioSetFrames[0].payload.length === 5 && ratioSetFrames[0].payload[0] === 2 && Math.abs(ratioSetFrames[0].payload.readFloatLE(1) - 268) < 1e-4);
+let invalidRatioThrows = 0;
+for (const bad of [0, -1, NaN, Infinity, 10000.5, '19']) {
+  try { buildSetShaftRatio(0, bad); } catch { invalidRatioThrows++; }
+}
+check('shaft ratio set rejects invalid values', invalidRatioThrows === 6, `threw ${invalidRatioThrows}/6`);
+let badChannelThrows = 0;
+for (const channel of [-1, 8, 1.5, '0']) {
+  try { buildSetShaftRatio(channel, 19); } catch { badChannelThrows++; }
+}
+check('shaft ratio set rejects invalid channels', badChannelThrows === 4, `threw ${badChannelThrows}/4`);
+const ratioQuery = new FrameParser().push(buildQueryShaftRatio(3));
+check('shaft ratio query encodes channel', ratioQuery.length === 1 && ratioQuery[0].type === FrameType.SHAFT_RATIO_QUERY && ratioQuery[0].payload.length === 1 && ratioQuery[0].payload[0] === 3);
+const ratioAckPayload = Buffer.alloc(6);
+ratioAckPayload[0] = 2; ratioAckPayload[1] = 0; ratioAckPayload.writeFloatLE(19, 2);
+check('shaft ratio ack parses channel, result and ratio', ratioAckPayload && JSON.stringify(parseShaftRatioAck(ratioAckPayload)) === JSON.stringify({ channelId: 2, result: 0, ratio: 19 }));
+check('shaft ratio ack rejects truncated payload', parseShaftRatioAck(Buffer.alloc(5)) === null);
+const badRatioAck = Buffer.alloc(6); badRatioAck.writeFloatLE(NaN, 2);
+check('shaft ratio ack rejects non-finite ratio', parseShaftRatioAck(badRatioAck) === null);
+check('motor running result is mapped', MBResult.MOTOR_RUNNING === 10 && /停止/.test(MBResultText[MBResult.MOTOR_RUNNING]));
 
 const tmFrame = buildTelemetry(
   [

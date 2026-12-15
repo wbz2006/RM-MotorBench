@@ -2144,6 +2144,7 @@ static void MotorBenchSendHeartbeatAck(void)
     ack.uptime_s = (uint16_t)(HAL_GetTick() / 1000);
     ack.motor_inventory_count = mb_inventory_used;
     ack.board_flags = (MotorBenchAnyMotorOnline() ? 0x01 : 0x00) | MB_CAP_POSITION_STEP | MB_CAP_SHAFT_POSITION | MB_CAP_POSITION_READY | MB_CAP_SPEED_RAMP | MB_CAP_STEP_TOLERANCE | MB_BOARD_FLAG;
+    ack.cap2 = MB_CAP2_SHAFT_RATIO;
 
     uint8_t *p = (uint8_t *)&ack;
     /* CRC 覆盖 type + len + body(len),与 buildFrame() 的规则一致 */

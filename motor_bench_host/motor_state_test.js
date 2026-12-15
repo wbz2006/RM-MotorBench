@@ -1387,7 +1387,7 @@ int main(int argc, char **argv) {
         CHECK(uart_output != uart_instance.recv_buff);
         uint8_t first[256];
         memcpy(first, uart_output, uart_output_len);
-        CHECK(uart_output_len == 13 && first[0] == 0xa5 && first[12] == 0x5a);
+        CHECK(uart_output_len == sizeof(MB_HeartbeatAck_s) && first[0] == 0xa5 && first[sizeof(MB_HeartbeatAck_s) - 1] == 0x5a);
         uart_instance.module_callback();
         CHECK(uart_sends == 1);
         CHECK(memcmp(first, uart_output, uart_output_len) == 0);
@@ -1933,10 +1933,11 @@ int main(void) {
     const fwHeader = fs.readFileSync(path.join(root, 'modules/motor_bench/motor_bench.h'), 'utf8');
     const fwMajor = Number(fwHeader.match(/#define MB_FW_VERSION_MAJOR (\d+)/)[1]);
     const fwMinor = Number(fwHeader.match(/#define MB_FW_VERSION_MINOR (\d+)/)[1]);
-    assert.equal(heartbeat.payload.length, 8);
+    assert.equal(heartbeat.payload.length, 9);
     assert.deepEqual(parseHeartbeatAck(heartbeat.payload), {
       fwVersion: `${fwMajor}.${fwMinor}`, inventoryCount: 3, boardFlags: 159 | boardFlag,
       anyMotorOnline: true, uptimeS: 1, seq: heartbeat.payload.readUInt16LE(6),
+      shaftRatioCapable: true,
     });
     const fragments = new FrameParser();
     const fragmented = [];
