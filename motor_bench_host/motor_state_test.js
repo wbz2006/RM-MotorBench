@@ -1469,9 +1469,8 @@ int main(int argc, char **argv) {
             receive_hex(prefix);
             receive_hex(argv[2] + chars);
             MB_TelemetryItem_s pending;
-            CHECK(MotorBenchGetMeasure(7, &pending) == MB_OK);
-            puts("PASS reproduced lost channel 7 when reset command crosses USB packet boundary");
-            receive_hex(argv[2] + strlen(argv[2]) - 14);
+            CHECK(MotorBenchGetMeasure(7, &pending) != MB_OK);
+            puts("PASS split reset across USB packet boundary keeps channel 7 unbind");
         } else {
             /* Deliver the stop+first-unbind, then one acknowledged channel at
              * a time, matching the browser's current reset sequence. */

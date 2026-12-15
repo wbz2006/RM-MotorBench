@@ -148,6 +148,17 @@ static volatile uint16_t mb_usb_rx_len[MB_USB_RX_SLOTS];
 static volatile uint8_t mb_usb_rx_ready = 0;  /* 中断侧写指针 */
 static volatile uint8_t mb_usb_rx_taken = 0;  /* 任务侧读指针 */
 
+/*
+ * 流式帧重组缓冲区:USB CDC 单包上限 64 字节,串口/DMA 也会把一帧拆成
+ * 多次回调。若每次只解析本次缓冲,跨包帧的尾巴会被当成噪声丢掉
+ * (旧批量解绑命令在包边界处会丢失被切开的那一帧)。
+ * 这里保留尚未组成完整帧的尾部(最多一帧减 1 字节),与下一次数据拼接后
+ * 继续解析;最大占用 = UART 缓冲 + 最长单帧。
+ */
+#define MB_RX_STREAM_MAX (MB_RX_BUFF_SIZE + 5 + MB_PAYLOAD_MAX)
+static uint8_t mb_rx_stream[MB_RX_STREAM_MAX];
+static uint16_t mb_rx_stream_len = 0;
+
 /**
  * @brief 把数据压入 USB 发送队列
  * @return 1=成功 0=队列已满,丢弃
@@ -406,6 +417,7 @@ void MotorBenchInit(void *handle)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    mb_rx_stream_len = 0;
 
     if (handle)
     {
@@ -448,6 +460,7 @@ void MotorBenchInitUSB(void)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    mb_rx_stream_len = 0;
 
     USB_Init_Config_s usb_config = {
         .tx_cbk = MotorBenchUsbTxCallback,
@@ -1562,13 +1575,35 @@ static void MotorBenchUsbRxCallback(uint16_t len)
  * @note  上位机可能一次 DMA 收到多帧或半帧,这里做流式重同步;
  *        校验失败时右移一字节继续找帧头,避免一次坏数据导致整块丢弃。
  */
-static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
+static void MotorBenchDispatch(uint8_t *buf, uint16_t chunk_len)
 {
+    /*
+     * 先与上次未解析完的尾部拼接,再统一按字节流扫描。
+     * 完整帧照常分发;末尾不完整的候选帧(以 0xA5 开头且长度/CRC 尚待确认)
+     * 留在 mb_rx_stream 中等待下一次读入,不再直接丢弃。
+     */
+    uint16_t append = chunk_len;
+    if (append > (uint16_t)(MB_RX_STREAM_MAX - mb_rx_stream_len))
+    {
+        LOGWARNING("[motor_bench] rx stream overflow: dropping %u pending bytes",
+                   (unsigned)mb_rx_stream_len);
+        mb_rx_stream_len = 0;
+        if (append > MB_RX_STREAM_MAX)
+            append = MB_RX_STREAM_MAX;
+    }
+    if (append > 0)
+    {
+        memcpy(mb_rx_stream + mb_rx_stream_len, buf, append);
+        mb_rx_stream_len = (uint16_t)(mb_rx_stream_len + append);
+    }
+
+    uint8_t *data = mb_rx_stream;
+    uint16_t len = mb_rx_stream_len;
     uint16_t i = 0;
     while (i < len)
     {
         /* 1. 找帧头 */
-        if (buf[i] != MB_FRAME_HEAD)
+        if (data[i] != MB_FRAME_HEAD)
         {
             i++;
             continue;
@@ -1587,8 +1622,8 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
         if (len - i < 5)
             break;
 
-        uint8_t type = buf[i + 1];
-        uint8_t payload_len = buf[i + 2];
+        uint8_t type = data[i + 1];
+        uint8_t payload_len = data[i + 2];
 
         /*
          * 负载长度越界说明这个 0xA5 不是真帧头(多半是数据里恰好出现该字节)。
@@ -1607,14 +1642,14 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
             break;
 
         /* 3. CRC 校验:覆盖 type + len + payload */
-        uint8_t crc = crc_8(&buf[i + 1], (uint16_t)(2 + payload_len));
-        if (crc != buf[i + 3 + payload_len] || buf[i + 3 + payload_len + 1] != MB_FRAME_TAIL)
+        uint8_t crc = crc_8(&data[i + 1], (uint16_t)(2 + payload_len));
+        if (crc != data[i + 3 + payload_len] || data[i + 3 + payload_len + 1] != MB_FRAME_TAIL)
         {
             i++; /* 帧头可能是数据的一部分,右移一位重找 */
             continue;
         }
 
-        uint8_t *payload = &buf[i + 3];
+        uint8_t *payload = &data[i + 3];
 
         /*
          * 安全门闩:心跳离线时不接受任何**会驱动电机**的命令。
@@ -1728,6 +1763,11 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
         }
         i += frame_len;
     }
+
+    uint16_t remain = (uint16_t)(len - i);
+    if (remain > 0 && i > 0)
+        memmove(data, data + i, remain);
+    mb_rx_stream_len = remain;
 }
 
 /* ---------------- 各帧处理 ---------------- */
