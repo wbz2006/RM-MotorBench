@@ -19,6 +19,7 @@
     "test:integration": "node integration_test.js",
     "test:motor-state": "node motor_state_test.js",
     "test:mc02-usb": "node mc02_usb_test.js",
+    "test:mc02-uart": "node mc02_uart_test.js",
     "test:fdcan": "node fdcan_adapter_test.js",
     "test:firmware-parity": "node --test firmware_parity_test.js",
     "test:setpoint": "node --test setpoint_test.js",

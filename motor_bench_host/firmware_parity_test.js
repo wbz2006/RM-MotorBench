@@ -25,7 +25,13 @@ test('MC02 retains shared control sources with explicit H723 hardware adaptation
   for (const [file, source] of a) {
     let left = source, right = mc02.get(file);
     if (file === 'application/motor_bench_app/motor_bench_app.c') {
-      assert.equal(right.trim(), sources('motorbench-c').get(file).trim(), 'MC02 uses the USB-only application');
+      // MC02 shares A's selectable-link init but exposes USART1 (huart1), not UART7.
+      assert.match(right, /MotorBenchInit\(&huart1\)/);
+      assert.doesNotMatch(right, /huart7/);
+      const strip = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '')
+        .split('\n').map(line => line.trim()).filter(Boolean).join('\n');
+      assert.equal(strip(left).replaceAll('huart7', 'huart1'), strip(right),
+        'MC02 app differs from A only by USART1 port selection');
       continue;
     }
     if (file === 'bsp/bsp_init.c') {
