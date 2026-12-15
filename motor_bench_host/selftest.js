@@ -45,6 +45,7 @@ import {
   describeConflict,
   usesDjiIdSegment,
   needsRxId,
+  resolveRequestRxId,
   RX_ID_MIN,
   RX_ID_MAX,
   MOTOR_ID_MIN,
@@ -351,17 +352,26 @@ console.log('\n== 8. dynamic add/remove motor ==');
     RX_ID_MIN === 0 && RX_ID_MAX === 0x7ff,
     `got ${RX_ID_MIN}..${RX_ID_MAX}`);
 
-  /*
-   * 固件侧校验规则的镜像(见 motor_bench.c 的 MotorBenchAddMotor):
-   *   DM   → rx_id 必须非 0
-   *   其它 → rx_id 必须为 0(否则 BAD_PARAM,防止"配了却不生效"的静默忽略)
-   */
-  const firmwareRxRule = (kind, rxId) =>
-    kind === MotorKind.DM ? (rxId !== 0 ? 'ok' : 'reject') : (rxId === 0 ? 'ok' : 'reject');
-  check('mirror rule: DM rejects a zero rx_id', firmwareRxRule(MotorKind.DM, 0) === 'reject');
-  check('mirror rule: DJI rejects a non-zero rx_id',
-    firmwareRxRule(MotorKind.M3508, 0x11) === 'reject');
-  check('mirror rule: DM accepts a real rx_id', firmwareRxRule(MotorKind.DM, 0x11) === 'ok');
+  for (const kind of [MotorKind.DM, MotorKind.DM8009P]) {
+    const add = new FrameParser().push(buildMotorAdd(kind, 1, 2, 0))[0];
+    const remove = new FrameParser().push(buildMotorRemove(kind, 1, 2, 0))[0];
+    check('DM Master ID 0 survives add/remove encoding',
+      add.payload.readUInt16LE(3) === 0 && remove.payload.readUInt16LE(3) === 0);
+    const inventory = parseInventory(Buffer.from([1, kind, 1, 2, 1, 0, 0]));
+    check('DM Master ID 0 survives inventory readback',
+      inventory?.count === 1 && inventory.items[0].rxId === 0);
+  }
+  check('explicit DM RX 0 is accepted by the server validator',
+    resolveRequestRxId(MotorKind.DM, 0).ok === true
+    && resolveRequestRxId(MotorKind.DM8009P, 0).ok === true);
+  check('missing DM RX is rejected instead of defaulting to 0',
+    resolveRequestRxId(MotorKind.DM, undefined).ok === false
+    && resolveRequestRxId(MotorKind.DM8009P, null).ok === false
+    && resolveRequestRxId(MotorKind.HT, 0).ok === false);
+  check('DJI request RX still defaults to 0 and rejects out-of-range values',
+    resolveRequestRxId(MotorKind.M3508, undefined).value === 0
+    && resolveRequestRxId(MotorKind.M3508, 0x800).ok === false
+    && resolveRequestRxId(MotorKind.DM, 0x800).ok === false);
 }
 
 /* ---------------- 串口写入返回值(回归测试) ---------------- */
