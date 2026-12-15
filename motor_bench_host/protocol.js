@@ -41,6 +41,8 @@ export const FrameType = {
   MOTOR_UNBIND: 0x0c,
   LOOP_SET: 0x0d,
   POSITION_STEP: 0x0e,
+  SHAFT_RATIO_SET: 0x0f,
+  SHAFT_RATIO_QUERY: 0x10,
   TELEMETRY: 0x81,
   INVENTORY_REPORT: 0x82,
   MOTOR_ADD_ACK: 0x8a,
@@ -49,6 +51,7 @@ export const FrameType = {
   UNBIND_ACK: 0x8d,
   LOOP_SET_ACK: 0x8e,
   POSITION_STEP_ACK: 0x8f,
+  SHAFT_RATIO_ACK: 0x90,
 };
 
 /** 电机种类,需与固件 MB_MotorKind_e 一致 */
@@ -82,6 +85,23 @@ export const MotorKindLabel = {
   [MotorKind.LK]: '岭芯 LK9025',
   [MotorKind.HT]: '海泰 HT04',
 };
+
+/* 每个电机可配置的轴比 = 转子转数 / 输出轴转数。
+ * 旧固件把 M2006/M3508 固定为 36/19，其余型号为 1；新固件通过心跳扩展位声明支持。 */
+export const SHAFT_RATIO_MIN = 0.01;
+export const SHAFT_RATIO_MAX = 10000;
+export const SHAFT_RATIO_CAPABLE_BIT = 0x01;
+
+/** 旧端/默认轴比（转子转数 : 输出轴转数）。 */
+export function defaultShaftRatio(kind) {
+  if (kind === MotorKind.M2006) return 36;
+  if (kind === MotorKind.M3508) return 19;
+  return 1;
+}
+
+export function validShaftRatio(ratio) {
+  return Number.isFinite(ratio) && ratio >= SHAFT_RATIO_MIN && ratio <= SHAFT_RATIO_MAX;
+}
 
 /* ============================================================
  * CAN ID 冲突预检
@@ -428,6 +448,32 @@ export function parsePositionStepAck(payload) {
   return { channelId: payload[0], requestId: payload.readUInt16LE(1), result: payload[3], target };
 }
 
+/** Configure per-motor shaft ratio = rotor revolutions / output-shaft revolutions. */
+export function buildSetShaftRatio(channelId, ratio) {
+  if (!Number.isInteger(channelId) || channelId < 0 || channelId > 7)
+    throw new Error('通道号无效');
+  if (!validShaftRatio(ratio))
+    throw new Error(`减速比必须为 ${SHAFT_RATIO_MIN}～${SHAFT_RATIO_MAX} 之间的有限数值`);
+  const payload = Buffer.alloc(5);
+  payload[0] = channelId;
+  payload.writeFloatLE(ratio, 1);
+  return buildFrame(FrameType.SHAFT_RATIO_SET, payload);
+}
+
+/** Query the channel's active shaft ratio. */
+export function buildQueryShaftRatio(channelId) {
+  if (!Number.isInteger(channelId) || channelId < 0 || channelId > 7)
+    throw new Error('通道号无效');
+  return buildFrame(FrameType.SHAFT_RATIO_QUERY, Buffer.from([channelId]));
+}
+
+export function parseShaftRatioAck(payload) {
+  if (payload.length !== 6) return null;
+  const ratio = payload.readFloatLE(2);
+  if (!Number.isFinite(ratio)) return null;
+  return { channelId: payload[0], result: payload[1], ratio };
+}
+
 /**
  * 使能/停止
  * @param {number} channelId
@@ -487,6 +533,7 @@ export const MBResult = {
   POSITION_BUSY: 7,
   FEEDBACK_UNAVAILABLE: 8,
   POSITION_RANGE: 9,
+  MOTOR_RUNNING: 10,
 };
 
 /** 返回码 → 给人看的原因(直接用于界面提示) */
@@ -503,6 +550,7 @@ export const MBResultText = {
   [MBResult.POSITION_BUSY]: '上一位置目标尚未到位（输出轴误差超过 1°），请检查位置/速度 PID 和负载',
   [MBResult.FEEDBACK_UNAVAILABLE]: '板端位置反馈离线或无效，请检查 CAN 连接与电机反馈',
   [MBResult.POSITION_RANGE]: '相对本次零点的累计目标超出范围，或超过电调实际位置量程',
+  [MBResult.MOTOR_RUNNING]: '请先停止该通道电机，再修改减速比',
 };
 
 /**
@@ -824,19 +872,22 @@ export function parseLoopSetAck(payload) {
  *
  * @note 与固件 MB_HeartbeatAck_s 一致的统一格式:
  *         head type len body(len) crc tail
- *       body = fw_major fw_minor inventory flags uptime(2) seq(2) = 8 字节
+ *       body = fw_major fw_minor inventory flags uptime(2) seq(2) [cap2(1)] = 8 或 9 字节
+ *       旧固件不带 cap2；新固件在末尾追加扩展能力字节。
  *
- * @param {{fwMajor?:number,fwMinor?:number,inventory?:number,flags?:number,uptime?:number,seq?:number}} f
+ * @param {{fwMajor?:number,fwMinor?:number,inventory?:number,flags?:number,uptime?:number,seq?:number,cap2?:number}} f
  * @returns {Buffer}
  */
 export function buildHeartbeatAck(f = {}) {
-  const body = Buffer.alloc(8);
+  const withCap2 = f.cap2 !== undefined;
+  const body = Buffer.alloc(withCap2 ? 9 : 8);
   body[0] = f.fwMajor ?? 1;
   body[1] = f.fwMinor ?? 0;
   body[2] = f.inventory ?? 0;
   body[3] = f.flags ?? 0;
   body.writeUInt16LE(f.uptime ?? 0, 4);
   body.writeUInt16LE(f.seq ?? 0, 6);
+  if (withCap2) body[8] = f.cap2 & 0xff;
 
   return buildFrame(FrameType.HEARTBEAT, body);
 }
@@ -874,8 +925,8 @@ export function buildTelemetry(items, seq = 0) {
 
 /**
  * 心跳应答解析
- * 布局:head(1) type(1) len(1) body(8) crc(1) tail(1)
- *       body = fw_major fw_minor inventory flags uptime(2) seq(2)
+ * 布局:head(1) type(1) len(1) body(8 或 9) crc(1) tail(1)
+ *       body = fw_major fw_minor inventory flags uptime(2) seq(2) [cap2(1)]
  * @param {Buffer} payload 帧负载(由 FrameParser 给出)
  */
 export function parseHeartbeatAck(payload) {
@@ -887,6 +938,7 @@ export function parseHeartbeatAck(payload) {
     anyMotorOnline: (payload[3] & 0x01) !== 0,
     uptimeS: payload.readUInt16LE(4),
     seq: payload.readUInt16LE(6),
+    shaftRatioCapable: payload.length >= 9 && (payload[8] & SHAFT_RATIO_CAPABLE_BIT) !== 0,
   };
 }
 

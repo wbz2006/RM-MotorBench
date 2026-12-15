@@ -204,7 +204,7 @@ if (!process.versions.electron) {
       const gearing = await evaluate(`(async () => {
         const { initLoaderTest } = await import('./loader-test-ui.js');
         const results = [];
-        for (const builtInRatio of [36, 19]) {
+        for (const builtInRatio of [36, 19, 268]) {
           const host = document.createElement('div'); document.body.appendChild(host);
           let command;
           const test = initLoaderTest(host, {

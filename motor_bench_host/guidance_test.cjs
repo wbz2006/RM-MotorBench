@@ -40,7 +40,9 @@ if (!process.versions.electron) {
     const send = (type, data) => broadcast({ type, data });
     let fwVersion = '1.12';
     let boardFlags = 0;
-    const pulse = () => send('heartbeat', { fwVersion, boardFlags, uptimeS: 60, inventoryCount: 1 });
+    let shaftRatioCapable = false;
+    let mockShaftRatio = 19;
+    const pulse = () => send('heartbeat', { fwVersion, boardFlags, uptimeS: 60, inventoryCount: 1, shaftRatioCapable });
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     const evaluate = expression => win.webContents.executeJavaScript(expression);
     const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
@@ -62,18 +64,25 @@ if (!process.versions.electron) {
       fs.writeFileSync(path.join(process.env.MOTORBENCH_GUIDANCE_SCREENSHOTS, name + '.png'), image.toPNG());
     }
     const motor = { kind: 2, canBus: 1, motorId: 2, rxId: 0 };
-    const telemetry = (online, enabled) => send('telemetry', { items: [{
-      channelId: 0, online, enabled, ref: 0, speed: 0, torque: 0, angle: 0, temperature: 28,
+    const telemetry = (online, enabled, angle = 0, ref = 0) => send('telemetry', { items: [{
+      channelId: 0, online, enabled, ref, speed: 0, torque: 0, angle, temperature: 28,
     }] });
     wss.on('connection', ws => {
       connectedClients++;
-      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp'] }));
+      ws.send(JSON.stringify({ type: 'hello', capabilities: ['resetChannels', 'setLoop', 'wifiTcp', 'shaftRatio'] }));
       ws.send(JSON.stringify({ type: 'serial', open: false }));
       ws.on('message', raw => {
         const command = JSON.parse(raw);
         commands.push(command);
         if (command.type === 'listPorts') ws.send(JSON.stringify({ type: 'ports', ports: [] }));
         if (autoReset && command.type === 'unbind') send('unbindAck', { channelId: command.channelId, result: 0 });
+        if (command.type === 'queryShaftRatio')
+          send('shaftRatioAck', { channelId: command.channelId, result: 0, ratio: mockShaftRatio });
+        if (command.type === 'setShaftRatio') {
+          const ok = Number.isFinite(command.ratio) && command.ratio >= 0.01 && command.ratio <= 10000;
+          if (ok) mockShaftRatio = command.ratio;
+          send('shaftRatioAck', { channelId: command.channelId, result: ok ? 0 : 1, ratio: ok ? command.ratio : mockShaftRatio });
+        }
       });
     });
     try {
@@ -158,6 +167,47 @@ if (!process.versions.electron) {
       telemetry(true, false);
       await until(() => evaluate('!document.querySelector("[data-role=enable]").disabled'), 'live motor feedback');
       assert.match(await text('#feedbackState'), /1\/1 在线/);
+      // Old firmware falls back to the built-in M3508 ratio and locks the control.
+      assert.equal(await evaluate('document.querySelector("[data-role=shaftRatio]").value'), '19');
+      assert.equal(await evaluate('document.querySelector("[data-role=shaftRatio]").disabled'), true);
+      assert.match(await text('[data-role=shaftRatioMsg]'), /旧固件固定减速比/);
+      shaftRatioCapable = true; fwVersion = '1.28'; boardFlags = 0x20 | 0x04; pulse();
+      await until(() => evaluate('!document.querySelector("[data-role=shaftRatio]").disabled'), 'shaft ratio enabled on new firmware');
+      telemetry(true, false);
+      await until(() => commands.some(c => c.type === 'queryShaftRatio' && c.channelId === 0), 'shaft ratio queried after bind');
+      await until(async () => (await evaluate('document.querySelector("[data-role=shaftRatio]").value')) === '19', 'queried ratio displayed');
+      const ratioSetCount = () => commands.filter(c => c.type === 'setShaftRatio').length;
+      const ratioSetsBefore = ratioSetCount();
+      await evaluate('(() => { const input = document.querySelector("[data-role=shaftRatio]"); input.value = "0"; document.querySelector("[data-role=shaftRatioApply]").click(); })()');
+      await until(async () => /轴比必须为/.test(await text('[data-role=shaftRatioMsg]')), 'invalid ratio rejected locally');
+      assert.equal(ratioSetCount(), ratioSetsBefore, 'invalid shaft ratio is not sent');
+      await evaluate('(() => { const input = document.querySelector("[data-role=shaftRatio]"); input.value = "268"; document.querySelector("[data-role=shaftRatioApply]").click(); })()');
+      await until(() => commands.some(c => c.type === 'setShaftRatio' && c.channelId === 0 && c.ratio === 268), '268:1 shaft ratio command');
+      await until(async () => (await evaluate('document.querySelector("[data-role=shaftRatio]").value')) === '268', 'applied ratio displayed');
+      assert.match(await text('[data-role=shaftRatioMsg]'), /已应用轴比 268/);
+      assert.equal(commands.filter(c => c.type === 'queryShaftRatio').length, 1, 'ratio is queried once per bind');
+      // Position input stays output-shaft degrees with the configured ratio.
+      await click('[data-role=loopAngle]');
+      await until(() => commands.some(c => c.type === 'setLoop' && c.mask === 7), 'position loop requested for ratio test');
+      send('loopAck', { channelId: 0, mask: 7, result: 0 });
+      await until(() => evaluate('document.querySelector("[data-role=unit]").textContent === "deg"'), 'position unit ready for ratio test');
+      assert.match(await text('[data-role=targetHelp]'), /当前轴比 268:1（转子 : 输出轴）/);
+      const ratioRefStart = commands.length;
+      await evaluate('(() => { const input = document.querySelector("[data-role=num]"); input.value = "90"; input.dispatchEvent(new Event("change")); })()');
+      await until(() => commands.slice(ratioRefStart).some(c => c.type === 'setRef' && c.ref === 90), '90 degree output-shaft target forwarded');
+      telemetry(true, false, 90, 90);
+      await delay(80);
+      assert.equal(await evaluate('document.querySelector("[data-role=num]").value'), '90');
+      await click('[data-role=loopAngle]');
+      await until(() => commands.filter(c => c.type === 'setLoop').at(-1)?.mask === 3, 'return to speed loop after ratio test');
+      send('loopAck', { channelId: 0, mask: 3, result: 0 });
+      await until(() => evaluate('document.querySelector("[data-role=unit]").textContent === "rpm"'), 'speed unit restored after ratio test');
+      // Restore legacy capability for the remaining identity and ramp checks.
+      shaftRatioCapable = false; fwVersion = '1.12'; boardFlags = 0; pulse();
+      await until(() => evaluate('document.querySelector("[data-role=shaftRatio]").disabled'), 'legacy firmware locks ratio control again');
+      assert.equal(await evaluate('document.querySelector("[data-role=shaftRatio]").value'), '19');
+      mockShaftRatio = 19;
+      telemetry(true, false);
       boardFlags = 0x20; pulse();
       await until(async () => (await text('#linkText')) === 'A 板在线', 'A identity from heartbeat');
       boardFlags = 0x40; pulse();

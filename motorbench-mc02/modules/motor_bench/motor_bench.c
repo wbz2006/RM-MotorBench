@@ -382,6 +382,8 @@ static void MotorBenchHandleEnable(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleSetPid(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleQueryPid(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleUnbind(uint8_t *buf, uint16_t len);
+static void MotorBenchHandleSetShaftRatio(const uint8_t *buf, uint16_t len);
+static void MotorBenchHandleQueryShaftRatio(const uint8_t *buf, uint16_t len);
 static void MotorBenchSendAddAck(const MB_MotorAddAck_s *ack);
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len);
 /*
@@ -391,6 +393,7 @@ static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t 
 void MotorBenchForceStopInstance(MB_MotorKind_e kind, void *instance);
 static uint8_t MotorBenchSetRefInstance(MB_MotorKind_e kind, void *instance, float ref);
 static uint8_t MotorBenchSetLoopInstance(MB_MotorKind_e kind, void *instance, Closeloop_Type_e loop);
+static float MotorBenchDefaultShaftRatio(MB_MotorKind_e kind);
 
 /* ---------------- 初始化 ---------------- */
 
@@ -886,6 +889,7 @@ uint8_t MotorBenchBind(uint8_t channel_id, MB_MotorKind_e kind, uint8_t can_bus,
     mb_channels[channel_id].channel_id = channel_id;
     mb_channels[channel_id].inv_index = found;
     mb_channels[channel_id].kind = kind;
+    mb_channels[channel_id].shaft_ratio = MotorBenchDefaultShaftRatio(kind);
     mb_channels[channel_id].can_bus = can_bus;
     mb_channels[channel_id].motor_id = motor_id;
     mb_channels[channel_id].outer_loop = outer_loop;
@@ -949,6 +953,7 @@ uint8_t MotorBenchAttachInstance(uint8_t channel_id, MB_MotorKind_e kind, void *
             return MB_ERR_DUPLICATE;
     }
     mb_channels[channel_id].kind = kind;
+    mb_channels[channel_id].shaft_ratio = MotorBenchDefaultShaftRatio(kind);
     mb_channels[channel_id].motor_ptr = instance;
     MotorBenchForceStopInstance(kind, instance);
     return MB_OK;
@@ -1155,13 +1160,48 @@ uint8_t MotorBenchSetLoop(uint8_t channel_id, Closeloop_Type_e loop)
     return MB_OK;
 }
 
-/* Public position degrees refer to the gearbox output shaft. Drivers and
- * position_zero retain rotor degrees, so PID tuning and speed units stay intact. */
-static float MotorBenchPositionRatio(MB_MotorKind_e kind)
+/* Public position degrees refer to the output shaft. Drivers and position_zero
+ * retain rotor degrees, so PID tuning and speed units stay intact. */
+static float MotorBenchDefaultShaftRatio(MB_MotorKind_e kind)
 {
     if (kind == MB_MOTOR_M2006) return 36.0f;
     if (kind == MB_MOTOR_M3508) return 19.0f;
     return 1.0f;
+}
+
+static float MotorBenchPositionRatio(const MB_MotorChannel_s *ch)
+{
+    if (!ch)
+        return 1.0f;
+    return (ch->shaft_ratio > 0.0f) ? ch->shaft_ratio : MotorBenchDefaultShaftRatio(ch->kind);
+}
+
+uint8_t MotorBenchSetShaftRatio(uint8_t channel_id, float ratio)
+{
+    if (channel_id >= MB_CHANNEL_MAX || !mb_channels[channel_id].is_used)
+        return MB_ERR_BAD_PARAM;
+    if (!isfinite(ratio) || ratio < MB_SHAFT_RATIO_MIN || ratio > MB_SHAFT_RATIO_MAX)
+        return MB_ERR_BAD_PARAM;
+    MB_MotorChannel_s *ch = &mb_channels[channel_id];
+    if (ch->status_bit_enable)
+        return MB_ERR_MOTOR_RUNNING;
+    ch->shaft_ratio = ratio;
+    ch->position_step_tolerance = 0.0f;
+    if (ch->kind == MB_MOTOR_M2006 || ch->kind == MB_MOTOR_M3508 || ch->kind == MB_MOTOR_GM6020)
+    {
+        DJIMotorInstance *m = (DJIMotorInstance *)ch->motor_ptr;
+        if (m)
+            m->position_deadband = 0.0f;
+    }
+    return MB_OK;
+}
+
+uint8_t MotorBenchGetShaftRatio(uint8_t channel_id, float *ratio)
+{
+    if (channel_id >= MB_CHANNEL_MAX || !mb_channels[channel_id].is_used || !ratio)
+        return MB_ERR_BAD_PARAM;
+    *ratio = MotorBenchPositionRatio(&mb_channels[channel_id]);
+    return MB_OK;
 }
 
 uint8_t MotorBenchSetEnable(uint8_t channel_id, uint8_t enable)
@@ -1183,7 +1223,7 @@ uint8_t MotorBenchSetEnable(uint8_t channel_id, uint8_t enable)
         if (MotorBenchGetMeasure(channel_id, &feedback) != MB_OK || !(feedback.status & 1) || !isfinite(feedback.measure_angle))
             return MB_ERR_BAD_PARAM;
         /* GetMeasure reports angle relative to the previous origin. */
-        ch->position_zero += feedback.measure_angle * MotorBenchPositionRatio(ch->kind);
+        ch->position_zero += feedback.measure_angle * MotorBenchPositionRatio(ch);
     }
     if (!enable || !ch->status_bit_enable)
     {
@@ -1298,13 +1338,14 @@ uint8_t MotorBenchSetRef(uint8_t channel_id, float ref)
     if (outer & ANGLE_LOOP)
     {
         /* Relative output-shaft degrees -> absolute driver degrees. */
+        float ratio = MotorBenchPositionRatio(&mb_channels[channel_id]);
         LIMIT_MIN_MAX(limited, -360.0f, 360.0f);
-        to_send = limited * MotorBenchPositionRatio(mb_channels[channel_id].kind) + mb_channels[channel_id].position_zero;
+        to_send = limited * ratio + mb_channels[channel_id].position_zero;
         if (MotorBenchIsDMKind(mb_channels[channel_id].kind))
         {
             DMMotorInstance *m = (DMMotorInstance *)mb_channels[channel_id].motor_ptr;
             LIMIT_MIN_MAX(to_send, -m->p_max * RAD_2_DEGREE, m->p_max * RAD_2_DEGREE);
-            limited = to_send - mb_channels[channel_id].position_zero;
+            limited = (to_send - mb_channels[channel_id].position_zero) / ratio;
         }
     }
 
@@ -1342,8 +1383,9 @@ static uint8_t MotorBenchPositionStepImpl(uint8_t channel_id, float delta_deg, f
     float ready_tolerance = ch->position_step_tolerance > 0.0f ? ch->position_step_tolerance : MB_POSITION_READY_TOLERANCE_DEG;
     if (fabsf(feedback.measure_angle - ch->ref_cmd) > ready_tolerance)
         return MB_ERR_POSITION_BUSY;
+    float ratio = MotorBenchPositionRatio(ch);
     float relative = (extended ? ch->ref_cmd : feedback.measure_angle) + delta_deg;
-    float absolute = relative * MotorBenchPositionRatio(ch->kind) + ch->position_zero;
+    float absolute = relative * ratio + ch->position_zero;
     /* Raw encoder totals include all prior speed/feeder tests. Only the
      * target relative to this enable origin is bounded here; a large raw
      * origin must not reject an otherwise legal move after re-enabling. */
@@ -1359,7 +1401,7 @@ static uint8_t MotorBenchPositionStepImpl(uint8_t channel_id, float delta_deg, f
         return MB_ERR_UNSUPPORTED;
     ch->position_step_tolerance = extended ? tolerance_deg : 0.0f;
     if (extended && (ch->kind == MB_MOTOR_M2006 || ch->kind == MB_MOTOR_M3508 || ch->kind == MB_MOTOR_GM6020))
-        ((DJIMotorInstance *)ch->motor_ptr)->position_deadband = tolerance_deg * MotorBenchPositionRatio(ch->kind);
+        ((DJIMotorInstance *)ch->motor_ptr)->position_deadband = tolerance_deg * ratio;
     ch->ref_cmd = relative;
     *target = relative;
     return MB_OK;
@@ -1426,7 +1468,7 @@ uint8_t MotorBenchGetMeasure(uint8_t channel_id, MB_TelemetryItem_s *out)
         out->measure_speed = m->measure.speed_aps / 6.0f; /* aps -> rpm */
         out->measure_torque = (float)m->measure.real_current;
         /* Speed mode needs cumulative rotor degrees for host-side feeder recovery. */
-        out->measure_angle = (ch->outer_loop & ANGLE_LOOP) ? (m->measure.total_angle - ch->position_zero) / MotorBenchPositionRatio(ch->kind) : m->measure.total_angle;
+        out->measure_angle = (ch->outer_loop & ANGLE_LOOP) ? (m->measure.total_angle - ch->position_zero) / MotorBenchPositionRatio(ch) : m->measure.total_angle;
         out->temperature = (int8_t)m->measure.temperature;
         /* 先判空再调用,避免 daemon 未注册时解引用空指针 */
         out->status |= (m->daemon && DaemonIsOnline(m->daemon)) ? 0x01 : 0x00;
@@ -1442,7 +1484,7 @@ uint8_t MotorBenchGetMeasure(uint8_t channel_id, MB_TelemetryItem_s *out)
         out->measure_torque = m->measure.torque;  /* N·m */
         out->measure_angle = m->measure.position * RAD_2_DEGREE;
         if (ch->outer_loop & ANGLE_LOOP)
-            out->measure_angle -= ch->position_zero;
+            out->measure_angle = (out->measure_angle - ch->position_zero) / MotorBenchPositionRatio(ch);
         out->status |= (m->daemon && DaemonIsOnline(m->daemon)) ? 0x01 : 0x00;
         break;
     }
@@ -1454,7 +1496,7 @@ uint8_t MotorBenchGetMeasure(uint8_t channel_id, MB_TelemetryItem_s *out)
         /* LK 的速度单位是 rad/s(与 DM 一致),不是 DJI 的 rpm */
         out->measure_speed = m->measure.speed_rads;
         out->measure_torque = (float)m->measure.real_current;
-        out->measure_angle = (ch->outer_loop & ANGLE_LOOP) ? m->measure.total_angle - ch->position_zero : m->measure.angle_single_round;
+        out->measure_angle = (ch->outer_loop & ANGLE_LOOP) ? (m->measure.total_angle - ch->position_zero) / MotorBenchPositionRatio(ch) : m->measure.angle_single_round;
         out->temperature = (int8_t)m->measure.temperature;
         out->status |= (m->daemon && DaemonIsOnline(m->daemon)) ? 0x01 : 0x00;
         break;
@@ -1469,7 +1511,7 @@ uint8_t MotorBenchGetMeasure(uint8_t channel_id, MB_TelemetryItem_s *out)
         out->measure_torque = m->measure.real_current;
         out->measure_angle = m->measure.total_angle * RAD_2_DEGREE;
         if (ch->outer_loop & ANGLE_LOOP)
-            out->measure_angle -= ch->position_zero;
+            out->measure_angle = (out->measure_angle - ch->position_zero) / MotorBenchPositionRatio(ch);
         /* HT 的 measure 里没有温度字段,保持 -128(未知) */
         out->status |= (m->motor_daemon && DaemonIsOnline(m->motor_daemon)) ? 0x01 : 0x00;
         break;
@@ -1644,7 +1686,8 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
             type != MB_FRAME_INVENTORY_QUERY &&
             type != MB_FRAME_MOTOR_ADD &&
             type != MB_FRAME_MOTOR_REMOVE &&
-            type != MB_FRAME_MOTOR_UNBIND)
+            type != MB_FRAME_MOTOR_UNBIND &&
+            type != MB_FRAME_SHAFT_RATIO_QUERY)
         {
             /*
              * 【诊断】拒绝时把门闩的真实状态一并打出来。
@@ -1721,6 +1764,12 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
                 uint8_t ack[3] = {payload[0], payload[1], MotorBenchSetLoop(payload[0], (Closeloop_Type_e)payload[1])};
                 MotorBenchSendTypedFrame(MB_FRAME_LOOP_SET_ACK, ack, sizeof(ack));
             }
+            break;
+        case MB_FRAME_SHAFT_RATIO_SET:
+            MotorBenchHandleSetShaftRatio(payload, payload_len);
+            break;
+        case MB_FRAME_SHAFT_RATIO_QUERY:
+            MotorBenchHandleQueryShaftRatio(payload, payload_len);
             break;
         default:
             LOGWARNING("[motor_bench] unknown frame type 0x%02X", type);
@@ -1845,6 +1894,39 @@ static void MotorBenchHandleUnbind(uint8_t *buf, uint16_t len)
     MotorBenchSendTypedFrame(MB_FRAME_UNBIND_ACK, ack, sizeof(ack));
 
     LOGINFO("[motor_bench] unbind ch=%d result=%d", ch, (int)result);
+}
+
+static void MotorBenchSendShaftRatioAck(uint8_t channel, uint8_t result, float ratio)
+{
+    uint8_t ack[sizeof(MB_ShaftRatioAck_s)];
+    ack[0] = channel;
+    ack[1] = result;
+    memcpy(&ack[2], &ratio, sizeof(ratio));
+    MotorBenchSendTypedFrame(MB_FRAME_SHAFT_RATIO_ACK, ack, sizeof(ack));
+}
+
+static void MotorBenchHandleSetShaftRatio(const uint8_t *buf, uint16_t len)
+{
+    if (len != sizeof(MB_ShaftRatioSetReq_s))
+        return;
+    uint8_t ch = buf[0];
+    float ratio = 0.0f;
+    memcpy(&ratio, &buf[1], sizeof(ratio));
+    uint8_t result = MotorBenchSetShaftRatio(ch, ratio);
+    float current = 0.0f;
+    MotorBenchGetShaftRatio(ch, &current);
+    MotorBenchSendShaftRatioAck(ch, result, result == MB_OK ? ratio : current);
+    LOGINFO("[motor_bench] shaft ratio ch=%d result=%d", (int)ch, (int)result);
+}
+
+static void MotorBenchHandleQueryShaftRatio(const uint8_t *buf, uint16_t len)
+{
+    if (len < sizeof(MB_ShaftRatioQueryReq_s))
+        return;
+    uint8_t ch = buf[0];
+    float ratio = 0.0f;
+    uint8_t result = MotorBenchGetShaftRatio(ch, &ratio);
+    MotorBenchSendShaftRatioAck(ch, result, ratio);
 }
 
 /* ---------------- PID 运行期整定 ---------------- */
@@ -2144,6 +2226,7 @@ static void MotorBenchSendHeartbeatAck(void)
     ack.uptime_s = (uint16_t)(HAL_GetTick() / 1000);
     ack.motor_inventory_count = mb_inventory_used;
     ack.board_flags = (MotorBenchAnyMotorOnline() ? 0x01 : 0x00) | MB_CAP_POSITION_STEP | MB_CAP_SHAFT_POSITION | MB_CAP_POSITION_READY | MB_CAP_SPEED_RAMP | MB_CAP_STEP_TOLERANCE | MB_BOARD_FLAG;
+    ack.cap2 = MB_CAP2_SHAFT_RATIO;
 
     uint8_t *p = (uint8_t *)&ack;
     /* CRC 覆盖 type + len + body(len),与 buildFrame() 的规则一致 */

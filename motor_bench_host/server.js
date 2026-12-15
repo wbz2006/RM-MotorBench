@@ -43,8 +43,11 @@ import {
   parseLoopSetAck,
   buildSetPid,
   buildPidQuery,
+  buildSetShaftRatio,
+  buildQueryShaftRatio,
   parsePidReport,
   parsePidSetAck,
+  parseShaftRatioAck,
   parseHeartbeatAck,
   parseTelemetry,
   parseInventory,
@@ -223,13 +226,30 @@ function handleCommand(cmd) {
     case 'query':
       writeToSerial(buildQuery());
       break;
+    case 'setShaftRatio':
+      try {
+        if (!writeToSerial(buildSetShaftRatio(cmd.channelId, Number(cmd.ratio))))
+          broadcast({ type: 'shaftRatioAck', data: { channelId: cmd.channelId, result: MBResult.BAD_PARAM, ratio: 0 } });
+      } catch (error) {
+        broadcast({ type: 'shaftRatioAck', data: { channelId: cmd.channelId, result: MBResult.BAD_PARAM, ratio: 0 } });
+        broadcast({ type: 'error', message: error.message });
+      }
+      break;
+    case 'queryShaftRatio':
+      try {
+        if (!writeToSerial(buildQueryShaftRatio(cmd.channelId)))
+          broadcast({ type: 'shaftRatioAck', data: { channelId: cmd.channelId, result: MBResult.BAD_PARAM, ratio: 0 } });
+      } catch (error) {
+        broadcast({ type: 'shaftRatioAck', data: { channelId: cmd.channelId, result: MBResult.BAD_PARAM, ratio: 0 } });
+      }
+      break;
     default:
       broadcast({ type: 'error', message: `未知指令: ${cmd.type}` });
   }
 }
 
 wss.on('connection', (ws) => {
-  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance'];
+  const capabilities = ['resetChannels', 'setLoop', 'positionStep', 'positionStepTolerance', 'shaftRatio'];
   capabilities.push('wifiTcp');
   broadcast({ type: 'clients', count: wss.clients.size });
   ws.send(JSON.stringify({ type: 'hello', protocol: 'motor-bench/1.0', capabilities }));
@@ -473,6 +493,9 @@ async function openSerial(portPath, baud) {
         } else if (fr.type === FrameType.POSITION_STEP_ACK) {
           const ack = parsePositionStepAck(fr.payload);
           if (ack) broadcast({ type: 'positionStepAck', data: ack });
+        } else if (fr.type === FrameType.SHAFT_RATIO_ACK) {
+          const ack = parseShaftRatioAck(fr.payload);
+          if (ack) broadcast({ type: 'shaftRatioAck', data: ack });
         }
       }
       });

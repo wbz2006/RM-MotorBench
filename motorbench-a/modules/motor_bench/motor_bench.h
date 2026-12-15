@@ -35,7 +35,7 @@
 
 /** 固件版本号,随心跳应答上报给上位机 */
 #define MB_FW_VERSION_MAJOR 1
-#define MB_FW_VERSION_MINOR 27
+#define MB_FW_VERSION_MINOR 28
 
 /* Heartbeat flags bits 5-6 identify the compiled board; 0 means unknown. */
 #if defined(STM32F427xx)
@@ -68,8 +68,8 @@
 /** 串口接收缓冲区大小 */
 #define MB_RX_BUFF_SIZE (MB_PAYLOAD_MAX * 2 + 16)
 
-/** 心跳应答负载长度:major/minor/inventory/flags(4) + uptime(2) + seq(2) */
-#define MB_HEARTBEAT_ACK_CRC_LEN 8
+/** 心跳应答负载长度:major/minor/inventory/flags(4) + uptime(2) + seq(2) + cap2(1) */
+#define MB_HEARTBEAT_ACK_CRC_LEN 9
 
 /** Feeder action bounds and heartbeat capability bit. */
 #define MB_POSITION_STEP_MAX_DEG 36000.0f
@@ -79,6 +79,11 @@
 #define MB_CAP_POSITION_READY 0x08u
 #define MB_CAP_STEP_TOLERANCE 0x80u
 #define MB_CAP_SPEED_RAMP 0x10u
+/* Heartbeat extended capability byte (cap2), appended after seq for old-host compatibility. */
+#define MB_CAP2_SHAFT_RATIO 0x01u
+/* Per-motor shaft ratio = rotor revolutions / output-shaft revolutions. */
+#define MB_SHAFT_RATIO_MIN 0.01f
+#define MB_SHAFT_RATIO_MAX 10000.0f
 /* Output-shaft degrees, shared by firmware retrigger gate and host readiness. */
 #define MB_POSITION_READY_TOLERANCE_DEG 1.0f
 
@@ -99,6 +104,7 @@ typedef enum
     MB_ERR_POSITION_BUSY = 7,   /* Previous position target is outside ready tolerance. */
     MB_ERR_FEEDBACK_UNAVAILABLE = 8, /* Missing, offline or invalid position feedback. */
     MB_ERR_POSITION_RANGE = 9,  /* Relative target or physical position span exceeded. */
+    MB_ERR_MOTOR_RUNNING = 10,  /* Stop the channel before changing shaft ratio. */
 } MB_Result_e;
 
 /** 帧类型 */
@@ -128,6 +134,8 @@ typedef enum
     MB_FRAME_MOTOR_UNBIND = 0x0C, /* 解绑通道(释放 is_used,否则无法改绑) */
     MB_FRAME_LOOP_SET = 0x0D,     /* channel_id, loop_mask; stop and change bound channel */
     MB_FRAME_POSITION_STEP = 0x0E, /* channel, request_id(u16), delta_output_deg(float) */
+    MB_FRAME_SHAFT_RATIO_SET = 0x0F,   /* channel, ratio(float, rotor:output) */
+    MB_FRAME_SHAFT_RATIO_QUERY = 0x10, /* channel */
     MB_FRAME_TELEMETRY = 0x81,    /* 板端遥测上报(仅板端发出) */
     MB_FRAME_INVENTORY_REPORT = 0x82, /* 电机清单应答(仅板端发出) */
     MB_FRAME_MOTOR_ADD_ACK = 0x8A,   /* 建电机结果应答(仅板端发出) */
@@ -136,6 +144,7 @@ typedef enum
     MB_FRAME_UNBIND_ACK = 0x8D,      /* 解绑结果应答(仅板端发出) */
     MB_FRAME_LOOP_SET_ACK = 0x8E,    /* channel_id, requested loop_mask, result */
     MB_FRAME_POSITION_STEP_ACK = 0x8F, /* channel, request_id(u16), result, target(float) */
+    MB_FRAME_SHAFT_RATIO_ACK = 0x90,   /* channel, result, ratio(float) */
 } MB_FrameType_e;
 
 /** 支持的电机种类,与 motor_def.h / 各驱动一一对应 */
@@ -175,6 +184,7 @@ typedef struct
     float ref_cmd;              /* 最近一次下发的参考值,用于上报 */
     float position_zero;        /* Position origin in driver degrees (DJI rotor), captured on each enable. */
     float position_step_tolerance; /* Previous feeder ready gate, in output-shaft degrees; 0 = manual. */
+    float shaft_ratio;          /* Rotor revolutions per output-shaft revolution; set only while stopped. */
 } MB_MotorChannel_s;
 
 /* ============================================================
@@ -347,7 +357,7 @@ typedef struct
     uint8_t tail;
 } MB_TelemetryFrame_s;
 
-/** 心跳应答帧:body = fw_major fw_minor inventory flags uptime(2) seq(2) = 8 字节 */
+/** 心跳应答帧:body = fw_major fw_minor inventory flags uptime(2) seq(2) cap2(1) = 9 字节 */
 typedef struct
 {
     uint8_t head;
@@ -359,6 +369,7 @@ typedef struct
     uint8_t board_flags;
     uint16_t uptime_s;
     uint16_t seq;
+    uint8_t cap2; /* bit0 = per-motor shaft ratio configuration */
     uint8_t crc;
     uint8_t tail;
 } MB_HeartbeatAck_s;
@@ -381,6 +392,27 @@ typedef struct
     uint8_t crc;
     uint8_t tail;
 } MB_InventoryFrame_s;
+
+/** 轴比配置请求体,5 字节:channel(1) + ratio(float LE,4) */
+typedef struct __attribute__((packed))
+{
+    uint8_t channel_id;
+    float ratio;
+} MB_ShaftRatioSetReq_s;
+
+/** 轴比查询请求体,1 字节 */
+typedef struct
+{
+    uint8_t channel_id;
+} MB_ShaftRatioQueryReq_s;
+
+/** 轴比应答体,6 字节:channel(1) + result(1) + ratio(float LE,4) */
+typedef struct __attribute__((packed))
+{
+    uint8_t channel_id;
+    uint8_t result;
+    float ratio;
+} MB_ShaftRatioAck_s;
 
 #pragma pack()
 
@@ -498,6 +530,15 @@ _Static_assert(offsetof(MB_HeartbeatAck_s, motor_inventory_count) == 5, "ack inv
 _Static_assert(offsetof(MB_HeartbeatAck_s, board_flags) == 6, "ack flags @6");
 _Static_assert(offsetof(MB_HeartbeatAck_s, uptime_s) == 7, "ack uptime @7");
 _Static_assert(offsetof(MB_HeartbeatAck_s, seq) == 9, "ack seq @9");
+_Static_assert(offsetof(MB_HeartbeatAck_s, cap2) == 11, "ack cap2 @11");
+_Static_assert(sizeof(MB_ShaftRatioSetReq_s) == 5, "shaft ratio set req must be 5 bytes");
+_Static_assert(offsetof(MB_ShaftRatioSetReq_s, channel_id) == 0, "shaft ratio set channel @0");
+_Static_assert(offsetof(MB_ShaftRatioSetReq_s, ratio) == 1, "shaft ratio set ratio @1");
+_Static_assert(sizeof(MB_ShaftRatioQueryReq_s) == 1, "shaft ratio query req must be 1 byte");
+_Static_assert(sizeof(MB_ShaftRatioAck_s) == 6, "shaft ratio ack must be 6 bytes");
+_Static_assert(offsetof(MB_ShaftRatioAck_s, channel_id) == 0, "shaft ratio ack channel @0");
+_Static_assert(offsetof(MB_ShaftRatioAck_s, result) == 1, "shaft ratio ack result @1");
+_Static_assert(offsetof(MB_ShaftRatioAck_s, ratio) == 2, "shaft ratio ack ratio @2");
 _Static_assert(offsetof(MB_HeartbeatAck_s, crc) == 3 + MB_HEARTBEAT_ACK_CRC_LEN, "heartbeat CRC must follow the declared payload");
 _Static_assert(offsetof(MB_HeartbeatAck_s, tail) == 4 + MB_HEARTBEAT_ACK_CRC_LEN, "heartbeat tail must follow CRC");
 _Static_assert(sizeof(MB_HeartbeatAck_s) == 5 + MB_HEARTBEAT_ACK_CRC_LEN, "heartbeat frame length must match its header");
@@ -682,6 +723,10 @@ uint8_t MotorBenchSetRef(uint8_t channel_id, float ref);
 
 /** Output-shaft degree increment from live feedback; manual targets stay limited to +/-360 degrees. */
 uint8_t MotorBenchPositionStep(uint8_t channel_id, float delta_deg, float *target);
+/** Configure rotor:output-shaft ratio while the channel is stopped; invalid values are rejected. */
+uint8_t MotorBenchSetShaftRatio(uint8_t channel_id, float ratio);
+/** Read the channel's current rotor:output-shaft ratio. */
+uint8_t MotorBenchGetShaftRatio(uint8_t channel_id, float *ratio);
 /** Extended feeder action: shared completion/ready tolerance, cumulative targets. */
 uint8_t MotorBenchPositionStepWithTolerance(uint8_t channel_id, float delta_deg, float tolerance_deg, float *target);
 
