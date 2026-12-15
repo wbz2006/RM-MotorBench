@@ -1064,6 +1064,48 @@ static int dm_profiles(void) {
     return failures ? 1 : 0;
 }
 #ifdef MB_SPEED_ACCEL_RAD
+static int registration(void) {
+    MotorBenchInitUSB();
+    MotorBenchSetMotorFactory(BenchMotorFactory, BenchMotorDestroy);
+    uint8_t slot;
+    MB_InventoryItemPublic_s item;
+    /* Order A: M3508 #1 then GM6020 #1 on the same bus. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 1, 0, &slot) == MB_OK && slot == 0);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_OK && slot == 1);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 1, 0, &slot) == MB_ERR_DUPLICATE);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_ERR_DUPLICATE);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_M3508, 1, 1, 0) == MB_OK);
+    CHECK(MotorBenchGetInventoryCount() == 1);
+    CHECK(MotorBenchGetInventory(0, &item) == MB_OK && item.kind == MB_MOTOR_GM6020 &&
+          item.motor_id == 1 && item.rx_id == 0);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_GM6020, 1, 1, 0) == MB_OK);
+    /* Order B: GM6020 #1 first, then M3508 #1. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_OK && slot == 0);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_ERR_DUPLICATE);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 1, 0, &slot) == MB_OK && slot == 1);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_M3508, 1, 1, 0) == MB_OK);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_GM6020, 1, 1, 0) == MB_OK);
+    /* Mixed bench: 3508 #1 + 6020 #1 + DM TX2/RX0x302 + DM TX6/RX6. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 1, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 1, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_DM, 1, 2, 0x302, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_DM, 1, 6, 6, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_DM8009P, 1, 2, 0x11, &slot) == MB_ERR_DUPLICATE);
+    /* Same explicit RX with different TX on the same bus is rejected. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_DM8009P, 1, 3, 0x302, &slot) == MB_ERR_DUPLICATE);
+    /* The same explicit RX on another bus is allowed. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_DM8009P, 2, 3, 0x302, &slot) == MB_OK);
+    /* Feedback / TX-slot conflict: M3508 #5 shares 0x205 with GM6020 #1. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 5, 0, &slot) == MB_ERR_DUPLICATE);
+    /* Reverse order feedback conflict: GM6020 #2 then M3508 #6. */
+    CHECK(MotorBenchAddMotor(MB_MOTOR_GM6020, 1, 2, 0, &slot) == MB_OK);
+    CHECK(MotorBenchAddMotor(MB_MOTOR_M3508, 1, 6, 0, &slot) == MB_ERR_DUPLICATE);
+    CHECK(MotorBenchRemoveMotor(MB_MOTOR_GM6020, 1, 2, 0) == MB_OK);
+    CHECK(MotorBenchGetInventoryCount() == 5);
+    if (!failures) puts("PASS unified registration: cross-model shared ID, duplicate/RX/TX-slot rejection, both orders, companion survives delete");
+    return failures ? 1 : 0;
+}
+
 static int shared_speed_ramp(unsigned kind) {
     void *instance = NULL;
     unsigned id = kind == MB_MOTOR_DM ? 6 : 1;
@@ -1409,6 +1451,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef DM8009P_T_MAX
     if (argc == 2 && !strcmp(argv[1], "dm-profiles")) return dm_profiles();
+    if (argc == 2 && !strcmp(argv[1], "registration")) return registration();
 #ifdef MB_SPEED_ACCEL_RAD
     if (argc == 2 && !strcmp(argv[1], "dm-speed-ramp")) return dm_speed_ramp();
     if (argc == 3 && !strcmp(argv[1], "shared-speed-ramp")) return shared_speed_ramp(atoi(argv[2]));
@@ -1889,6 +1932,10 @@ int main(void) {
     assert.equal(report.speed.MaxOut, 54);
     assert.equal(report.angle.MaxOut, 45);
     console.log(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n'));
+  }
+  {
+    const output = execFileSync(exe, ['registration'], { env, encoding: 'utf8', stdio: 'pipe' });
+    process.stdout.write(output);
   }
   {
     const speed = buildSetPid(1, 0, { Kp: 0.05, Ki: 0, Kd: 0, MaxOut: 0.375, IntegralLimit: 0.125, scaledLimits: true });

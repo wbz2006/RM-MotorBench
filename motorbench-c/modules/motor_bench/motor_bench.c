@@ -491,6 +491,24 @@ uint8_t MotorBenchGetLinkType(void)
  *       rx_id 冲突由 CANRegister() 直接拒绝并返回 NULL,
  *       由 MotorBenchAddMotor 转成错误码,不在这里重复判断。
  */
+/**
+ * @brief 判断两个电机配置是否占用同一个登记地址
+ *
+ * @note 同一型号(或 DM4310/DM8009P 两种达妙)在同一总线的同一 motor_id
+ *   视为重复;不同型号允许共用 motor_id —— 例如同总线 M3508 ID1 与
+ *   GM6020 ID1 的反馈 ID 分别是 0x201 与 0x205,并不冲突。
+ *   真正的反馈/TX 槽冲突由 MotorBenchCheckRxIdFree 与 CANRegister 判定。
+ */
+static uint8_t MotorBenchSameAddress(MB_MotorKind_e a_kind, uint8_t a_bus, uint8_t a_motor_id,
+                                     MB_MotorKind_e b_kind, uint8_t b_bus, uint8_t b_motor_id)
+{
+    if (a_bus != b_bus || a_motor_id != b_motor_id)
+        return 0;
+    if (a_kind == b_kind)
+        return 1;
+    return MotorBenchIsDMKind(a_kind) && MotorBenchIsDMKind(b_kind);
+}
+
 uint8_t MotorBenchRegisterMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_id, uint16_t rx_id, Closeloop_Type_e outer_loop, void *instance)
 {
     if (mb_inventory_used >= MB_CHANNEL_MAX)
@@ -503,10 +521,12 @@ uint8_t MotorBenchRegisterMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t mo
         LOGERROR("[motor_bench] register failed: bad param kind=%d bus=%d id=%d", (int)kind, can_bus, motor_id);
         return MB_ERR_BAD_PARAM;
     }
-    /* 同一总线上不允许重复登记同一 ID */
+    /* 与添加预检使用同一判定:允许不同型号共用同一 motor_id */
     for (uint8_t i = 0; i < mb_inventory_used; i++)
     {
-        if (mb_inventory[i].is_used && mb_inventory[i].can_bus == can_bus && mb_inventory[i].motor_id == motor_id)
+        if (mb_inventory[i].is_used &&
+            MotorBenchSameAddress(kind, can_bus, motor_id,
+                                  mb_inventory[i].kind, mb_inventory[i].can_bus, mb_inventory[i].motor_id))
         {
             LOGERROR("[motor_bench] register failed: bus%d id%d duplicated", can_bus, motor_id);
             return MB_ERR_DUPLICATE;
@@ -613,18 +633,33 @@ static uint16_t MotorBenchPredictRxId(MB_MotorKind_e kind, uint8_t motor_id)
  *       会因 rx_id 冲突而 __WFI() 停机 —— 那时机体已经占用了滤波器,
  *       无法回滚,且整块板子挂死。
  */
-static uint8_t MotorBenchCheckRxIdFree(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_id)
+static uint8_t MotorBenchUsesExplicitRxId(MB_MotorKind_e kind)
 {
-    uint16_t new_rx = MotorBenchPredictRxId(kind, motor_id);
-    if (new_rx == 0)
-        return MB_OK; /* 非 DJI 系,不参与该段冲突判定 */
+    return MotorBenchIsDMKind(kind) || kind == MB_MOTOR_HT;
+}
+
+static uint16_t MotorBenchEffectiveRxId(MB_MotorKind_e kind, uint8_t motor_id, uint16_t rx_id)
+{
+    return MotorBenchUsesExplicitRxId(kind) ? rx_id : MotorBenchPredictRxId(kind, motor_id);
+}
+
+static uint8_t MotorBenchCheckRxIdFree(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_id, uint16_t rx_id)
+{
+    uint8_t new_explicit = MotorBenchUsesExplicitRxId(kind);
+    uint16_t new_rx = MotorBenchEffectiveRxId(kind, motor_id, rx_id);
+    if (!new_explicit && new_rx == 0)
+        return MB_OK; /* 无固定反馈段,不参与该段冲突判定 */
 
     for (uint8_t i = 0; i < mb_inventory_used; i++)
     {
         if (!mb_inventory[i].is_used || mb_inventory[i].can_bus != can_bus)
             continue;
 
-        uint16_t exist_rx = MotorBenchPredictRxId(mb_inventory[i].kind, mb_inventory[i].motor_id);
+        uint8_t exist_explicit = MotorBenchUsesExplicitRxId(mb_inventory[i].kind);
+        uint16_t exist_rx = MotorBenchEffectiveRxId(mb_inventory[i].kind, mb_inventory[i].motor_id,
+                                                     mb_inventory[i].rx_id);
+        if (!exist_explicit && exist_rx == 0)
+            continue;
         if (exist_rx == new_rx)
         {
             LOGERROR("[motor_bench] add rejected: bus%d rx_id 0x%03X conflicts "
@@ -640,7 +675,8 @@ static uint8_t MotorBenchCheckRxIdFree(MB_MotorKind_e kind, uint8_t can_bus, uin
              *   所以文案从"6020/3508 两条规则"改为列出全部三段。
              */
             LOGERROR("[motor_bench] rule: 6020 rx=0x204+id, 3508/2006 rx=0x200+id, "
-                     "LK9025 rx=0x140+id; overlapping ranges must go on DIFFERENT CAN buses");
+                     "LK9025 rx=0x140+id; DM/HT use the explicit RX ID; "
+                     "equal RX IDs must go on DIFFERENT CAN buses");
             return MB_ERR_DUPLICATE;
         }
     }
@@ -697,13 +733,12 @@ uint8_t MotorBenchAddMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_i
         return MB_ERR_UNSUPPORTED;
     }
 
-    /* 2. 重复:同一总线上已有相同 (kind, bus, id) */
+    /* 2. 重复:同一总线上已有占用相同地址的电机 */
     for (uint8_t i = 0; i < mb_inventory_used; i++)
     {
         if (mb_inventory[i].is_used &&
-            (mb_inventory[i].kind == kind ||
-             (MotorBenchIsDMKind(kind) && MotorBenchIsDMKind(mb_inventory[i].kind))) &&
-            mb_inventory[i].can_bus == can_bus && mb_inventory[i].motor_id == motor_id)
+            MotorBenchSameAddress(kind, can_bus, motor_id,
+                                  mb_inventory[i].kind, mb_inventory[i].can_bus, mb_inventory[i].motor_id))
         {
             LOGERROR("[motor_bench] add rejected: bus%d id%d already exists", can_bus, motor_id);
             return MB_ERR_DUPLICATE;
@@ -711,7 +746,7 @@ uint8_t MotorBenchAddMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_i
     }
 
     /* 3. rx_id 冲突(必须在创建实例之前,见函数注释) */
-    uint8_t r = MotorBenchCheckRxIdFree(kind, can_bus, motor_id);
+    uint8_t r = MotorBenchCheckRxIdFree(kind, can_bus, motor_id, rx_id);
     if (r != MB_OK)
         return r;
 

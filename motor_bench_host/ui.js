@@ -275,7 +275,7 @@ function refreshAddHint() {
   }
 
   /* 冲突优先:直接给出"和谁撞、该改谁、能用哪些" */
-  const conflictMsg = describeConflict(canBus, inventory, kind, motorId);
+  const conflictMsg = describeConflict(canBus, inventory, kind, motorId, rx.value);
   if (conflictMsg) {
     showAddMsg(conflictMsg, true);
     return;
@@ -1470,7 +1470,7 @@ function bindEvents() {
      *   固件那道检查仍然保留 —— 界面可能因为清单还没刷新而与板端不一致,
      *   固件才是最终权威。
      */
-    const conflictMsg = describeConflict(canBus, inventory, kind, motorId);
+    const conflictMsg = describeConflict(canBus, inventory, kind, motorId, rx.value);
     if (conflictMsg) {
       showAddMsg(conflictMsg, true);
       return; /* 不发给板子 —— 明知会失败,不必浪费一次往返 */

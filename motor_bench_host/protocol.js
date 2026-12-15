@@ -186,20 +186,43 @@ export function availableIds(canBus, inventory, kind) {
   return free;
 }
 
+/** 该电机实际占用的反馈/发送 CAN ID;无法确定时返回 null */
+function effectiveRxId(kind, motorId, rxId) {
+  if (needsRxId(kind)) {
+    return Number.isInteger(rxId) && rxId >= RX_ID_MIN && rxId <= RX_ID_MAX ? rxId : null;
+  }
+  return predictRxId(kind, motorId) || null;
+}
+
+/** 两种型号是否共用同一登记地址空间(同型号,或达妙两种型号) */
+function sharesAddressSpace(a, b) {
+  const dmA = a === MotorKind.DM || a === MotorKind.DM8009P;
+  const dmB = b === MotorKind.DM || b === MotorKind.DM8009P;
+  return a === b || (dmA && dmB);
+}
+
 /**
  * 检查一个待添加的电机是否与已有电机冲突
  *
- * @returns {null|{existing:object, rxId:number}} 冲突时返回占用者;无冲突返回 null
+ * 与固件 MotorBenchSameAddress / MotorBenchCheckRxIdFree 保持同一判定:
+ *   - 同型号(或两种达妙)同总线同 motorId → duplicate;
+ *   - 同总线占用相同反馈/TX 槽 ID → rx(含 DJI/LK 推导段、达妙/HT 显式 RX,
+ *     以及不同型号之间的交叉冲突);
+ *   - 不同总线彼此隔离;不同型号允许共用同一 motorId(如 3508 ID1 与 6020 ID1)。
+ *
+ * @param {number} [rxId] 显式反馈 ID(DM/HT 需要;缺省时不判 RX 冲突)
+ * @returns {null|{existing:object, rxId:number|null, reason:'duplicate'|'rx'}}
  */
-export function findConflict(canBus, inventory, kind, motorId) {
-  if (!usesDjiIdSegment(kind)) return null;
-
-  const rx = predictRxId(kind, motorId);
+export function findConflict(canBus, inventory, kind, motorId, rxId) {
+  const newRx = effectiveRxId(kind, motorId, rxId);
   for (const m of inventory) {
     if (!m || m.canBus !== canBus) continue;
-    if (!usesDjiIdSegment(m.kind)) continue;
-    if (predictRxId(m.kind, m.motorId) === rx) {
-      return { existing: m, rxId: rx };
+    if (sharesAddressSpace(kind, m.kind) && m.motorId === motorId) {
+      return { existing: m, rxId: newRx, reason: 'duplicate' };
+    }
+    const existingRx = effectiveRxId(m.kind, m.motorId, m.rxId);
+    if (newRx !== null && existingRx !== null && existingRx === newRx) {
+      return { existing: m, rxId: newRx, reason: 'rx' };
     }
   }
   return null;
@@ -219,13 +242,30 @@ export function findConflict(canBus, inventory, kind, motorId) {
  *
  * @returns {string} 面向用户的中文提示
  */
-export function describeConflict(canBus, inventory, kind, motorId) {
-  const hit = findConflict(canBus, inventory, kind, motorId);
+export function describeConflict(canBus, inventory, kind, motorId, rxId) {
+  const hit = findConflict(canBus, inventory, kind, motorId, rxId);
   if (!hit) return '';
 
   const me = MotorKindLabel[kind] ?? `类型${kind}`;
   const other = MotorKindLabel[hit.existing.kind] ?? `类型${hit.existing.kind}`;
-  const rx = `0x${hit.rxId.toString(16).toUpperCase().padStart(3, '0')}`;
+  const hexId = (value) => `0x${value.toString(16).toUpperCase().padStart(3, '0')}`;
+  const rx = Number.isInteger(hit.rxId) ? hexId(hit.rxId) : null;
+
+  /* DM/HT 的显式反馈 ID 冲突(含与 DJI/LK 推导段交叉) */
+  if (!usesDjiIdSegment(kind) || !usesDjiIdSegment(hit.existing.kind)) {
+    if (hit.reason === 'duplicate') {
+      return `ID 冲突:${me}(CAN${canBus} ID${motorId})与已添加的 `
+        + `${other}(CAN${canBus} ID${hit.existing.motorId})占用了同一发送/设备 ID;`
+        + '请修改发送 ID,或先移除已添加的电机';
+    }
+    const existingRx = Number.isInteger(hit.existing.rxId)
+      ? hexId(hit.existing.rxId)
+      : (predictRxId(hit.existing.kind, hit.existing.motorId)
+        ? hexId(predictRxId(hit.existing.kind, hit.existing.motorId)) : '未知');
+    return `ID 冲突:${me}(CAN${canBus} ID${motorId})与已添加的 `
+      + `${other}(CAN${canBus} ID${hit.existing.motorId})共用反馈 ID ${rx}`
+      + `(已占用 RX ${existingRx})。请修改本颗的反馈/Master ID,或改接另一条 CAN 总线`;
+  }
 
   const free = availableIds(canBus, inventory, kind);
 
@@ -256,6 +296,8 @@ export function describeConflict(canBus, inventory, kind, motorId) {
     advice = `本颗 ${me} 与已是 6020 的 ${other} 冲突。`
       + `6020 与 3508/2006 的 ID 区间只在"相差 4"时重叠,`
       + `请把本颗 ${me} 拨到上面的可用 ID`;
+  } else if (hit.reason === 'duplicate') {
+    advice = `同一型号的同一拨码 ID 只能登记一次。请把本颗 ${me} 或 ${other} 改成可用 ID`;
   } else if (meIsDji3xxx && otherIsDji3xxx) {
     /* 3508 与 2006 同 ID —— 这是最容易被忽略的一类 */
     advice = `M3508 与 M2006 的反馈 ID 用同一公式(0x200+ID),`
@@ -494,8 +536,8 @@ export const MBResultText = {
   [MBResult.OK]: '成功',
   [MBResult.BAD_PARAM]: '参数无效、超出允许范围或通道未就绪',
   [MBResult.DUPLICATE]:
-    '冲突:该总线上已有电机占用同一 ID。' +
-    '注意 6020 用 0x204+ID、3508/2006 用 0x200+ID,两者区间重叠,必须分开挂在不同 CAN 总线上',
+    '冲突:该总线上已有电机占用相同地址或反馈 ID。' +
+    '注意 6020 用 0x204+ID、3508/2006 用 0x200+ID,重叠的反馈 ID(如 6020 ID1 与 3508 ID5)必须分开挂在不同 CAN 总线上;不同型号可共用同一拨码 ID',
   [MBResult.NOT_PROVISIONED]: '板端没有这颗电机,请先刷新清单',
   [MBResult.NOT_ENABLED]: '通道未使能',
   [MBResult.UNSUPPORTED]: '当前固件不支持该操作、电机类型或控制环',
