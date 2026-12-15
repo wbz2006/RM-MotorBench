@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { MotorKindLabel } from './protocol.js';
 import assert from 'node:assert/strict';
 import { firmwareRoot } from './firmware_test_paths.js';
-import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS, buildFrame, buildDmScanStart, buildDmScanCancel, parseDmScanReport, DmScanState, MBResult } from './protocol.js';
+import { FrameParser, FrameType, buildEnable, buildSetRef, buildPositionStep, parsePositionStepAck, buildMotorAdd, buildMotorRemove, buildAllStop, buildUnbind, buildHeartbeat, buildSetPid, buildSetLoop, parseHeartbeatAck, parseLoopSetAck, parsePidReport, parseInventory, parseTelemetry, MotorKind, PID_DEFAULTS, buildFrame, buildDmScanStart, buildDmScanCancel, parseDmScanReport, DmScanState, buildDmAddressSet, buildDmAddressCancel, parseDmAddressReport, DmAddressState, DmAddressDetail, MBResult } from './protocol.js';
 
 const root = firmwareRoot;
 const supportsAutoReconnect = fs.readFileSync(path.join(root, 'bsp/can/bsp_can.h'), 'utf8').includes('CANServiceTask');
@@ -235,6 +235,12 @@ static unsigned query_count[2];
 static uint8_t last_query[2][4];
 static unsigned scan_probe_count[2], scan_last_bus, scan_last_dlc;
 static uint8_t scan_last_data[8];
+static unsigned address_probe_count[2], address_last_dlc, address_last_reg, address_last_id;
+static uint8_t address_last_data[8];
+static unsigned addr_write_count[2], addr_write_last_bus, addr_write_last_dlc;
+static uint8_t addr_write_last_data[8];
+static unsigned hold_addr_write[2], fail_addr_write[2];
+static unsigned disable_count[2], disable_last_id[2];
 uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *can) {
     unsigned bus = can == &hcan2;
     if (release_after[bus] && !--release_after[bus]) pending_tx[bus] &= ~1u;
@@ -251,13 +257,33 @@ int HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *can, uint32_t mailbox) {
 }
 int HAL_CAN_AddTxMessage(CAN_HandleTypeDef *can, CAN_TxHeaderTypeDef *header, uint8_t *bytes, uint32_t *mailbox) {
     unsigned bus = can == &hcan2;
-    if (tx_fail[bus]) return HAL_ERROR;
+    int is_addr_write = header->StdId == 0x7ff && header->DLC == 8 &&
+        bytes[2] == 0x55 && bytes[3] == 0x08 && bytes[4] >= 1 && bytes[4] <= 15;
+    if (tx_fail[bus] || (is_addr_write && fail_addr_write[bus])) return HAL_ERROR;
     *mailbox = 0;
     for (unsigned i = 0; i < 3; i++) if (!(pending_tx[bus] & (1u << i))) {
         *mailbox = 1u << i; break;
     }
     if (!*mailbox) return HAL_ERROR;
-    if (hold_tx[bus]) pending_tx[bus] |= *mailbox;
+    if (hold_tx[bus] || (is_addr_write && hold_addr_write[bus])) pending_tx[bus] |= *mailbox;
+    if (header->StdId == 0x7ff && bytes[2] == 0x33 && (bytes[3] == 0x07 || bytes[3] == 0x08)) {
+        address_probe_count[bus]++;
+        address_last_dlc = header->DLC;
+        address_last_reg = bytes[3];
+        address_last_id = bytes[0];
+        memcpy(address_last_data, bytes, 8);
+    }
+    if (is_addr_write) {
+        addr_write_count[bus]++;
+        addr_write_last_bus = bus;
+        addr_write_last_dlc = header->DLC;
+        memcpy(addr_write_last_data, bytes, 8);
+    }
+    if (header->StdId >= 1 && header->StdId <= 15 && header->DLC == 8 &&
+        bytes[0] == 0xff && bytes[1] == 0xff && bytes[6] == 0xff && bytes[7] == 0xfd) {
+        disable_count[bus]++;
+        disable_last_id[bus] = header->StdId;
+    }
     if (header->StdId == 0x7ff) {
         if (bytes[2] == 0xcc) {
             CHECK(header->DLC == 4);
@@ -1496,6 +1522,194 @@ static int dm_scan(void) {
     return failures ? 1 : 0;
 }
 
+static void dm_addr_reply(uint32_t std_id, uint8_t id, uint8_t reg, uint32_t value) {
+    uint8_t reply[8] = {0};
+    reply[0] = id;
+    reply[1] = 0;
+    reply[2] = 0x33;
+    reply[3] = reg;
+    reply[4] = (uint8_t)(value & 0xff);
+    reply[5] = (uint8_t)((value >> 8) & 0xff);
+    reply[6] = (uint8_t)((value >> 16) & 0xff);
+    reply[7] = (uint8_t)((value >> 24) & 0xff);
+    test_can_rx_push_data(&hcan1, CAN_RX_FIFO0, std_id, 8, reply);
+    HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+}
+static void dm_addr_feedback(uint8_t master, uint8_t id) {
+    uint8_t fb[8] = { id, 0, 0, 0, 0, 0, 0, 0 };
+    test_can_rx_push_data(&hcan1, CAN_RX_FIFO0, master, 8, fb);
+    HAL_CAN_RxFifo0MsgPendingCallback(&hcan1);
+}
+static int dm_address(void) {
+    MotorBenchInitUSB();
+    receive_hex("${buildHeartbeat().toString('hex')}");
+    usb_output_len = 0;
+    CHECK(CANGetFilterFree(&hcan1) == 14 && CANGetFilterFree(&hcan2) == 14);
+
+    /* 2 -> 3: confirm source, target free (DLC4/8), disable ACK, write, readback ESC_ID. */
+    receive_hex("${buildDmAddressSet(1, 2, 3).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13 && CANGetFilterFree(&hcan2) == 14);
+    CHECK(hardware_filters[0].FilterActivation == CAN_FILTER_ENABLE);
+    CHECK(hardware_filters[0].FilterMode == CAN_FILTERMODE_IDMASK);
+    CHECK(hardware_filters[0].FilterScale == CAN_FILTERSCALE_32BIT);
+    CHECK(address_probe_count[0] == 1 && address_last_id == 2 && address_last_reg == 0x07 && address_last_dlc == 4);
+    dm_addr_reply(2, 2, 0x07, 2);
+    MotorBenchTask();
+    CHECK(address_probe_count[0] == 2 && address_last_id == 3 && address_last_reg == 0x07 && address_last_dlc == 4);
+    now += 70; MotorBenchTask();
+    CHECK(address_last_id == 3 && address_last_reg == 0x07 && address_last_dlc == 8);
+    now += 70; MotorBenchTask();
+    CHECK(disable_count[0] == 1 && disable_last_id[0] == 2);
+    dm_addr_feedback(2, 2);
+    MotorBenchTask();
+    CHECK(addr_write_count[0] == 1 && addr_write_last_bus == 0 && addr_write_last_dlc == 8);
+    CHECK(addr_write_last_data[0] == 2 && addr_write_last_data[1] == 0 &&
+          addr_write_last_data[2] == 0x55 && addr_write_last_data[3] == 0x08 &&
+          addr_write_last_data[4] == 3 && addr_write_last_data[5] == 0 && addr_write_last_data[7] == 0);
+    MotorBenchTask();
+    CHECK(address_probe_count[0] == 4 && address_last_id == 3 && address_last_reg == 0x08 && address_last_dlc == 4);
+    dm_addr_reply(2, 3, 0x08, 3);
+    MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14 && hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    print_wire("DM_ADDR_OK_WIRE");
+
+    /* Change back 3 -> 2 using direct DLC4 replies and verify RAM only path. */
+    receive_hex("${buildDmAddressSet(1, 3, 2).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    CHECK(address_probe_count[0] == 5 && address_last_id == 3 && address_last_reg == 0x07 && address_last_dlc == 4);
+    dm_addr_reply(2, 3, 0x07, 2);
+    MotorBenchTask();
+    CHECK(address_last_id == 2 && address_last_reg == 0x07 && address_last_dlc == 4);
+    now += 70; MotorBenchTask();
+    CHECK(address_last_id == 2 && address_last_dlc == 8);
+    now += 70; MotorBenchTask();
+    CHECK(disable_count[0] == 2 && disable_last_id[0] == 3);
+    dm_addr_feedback(2, 3);
+    MotorBenchTask();
+    CHECK(addr_write_count[0] == 2 && addr_write_last_data[0] == 3 && addr_write_last_data[4] == 2);
+    MotorBenchTask();
+    CHECK(address_last_id == 2 && address_last_reg == 0x08 && address_last_dlc == 4);
+    dm_addr_reply(2, 2, 0x08, 2);
+    MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14 && hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    print_wire("DM_ADDR_BACK_WIRE");
+
+    /* Invalid request (old == new) is rejected without touching filters. */
+    usb_output_len = 0;
+    receive_hex("${buildFrame(FrameType.DM_ADDRESS_SET, Buffer.from([1, 5, 5])).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    print_wire("DM_ADDR_BAD_WIRE");
+
+    /* Runtime failure details: each stage must release the temporary filter. */
+    usb_output_len = 0;
+    /* Source no reply: DLC4 then DLC8 timeouts. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    now += 70; MotorBenchTask(); CHECK(address_last_id == 4 && address_last_reg == 0x07 && address_last_dlc == 8);
+    now += 70; MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14 && hardware_filters[0].FilterActivation == CAN_FILTER_DISABLE);
+    /* Master conflict: reply reports 0x7FF. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 0x7ff); MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    /* Master conflict: reply frame id differs from master value. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(6, 4, 0x07, 4); MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    /* Target occupied: new ID responds to Master read. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    CHECK(address_last_id == 5 && address_last_reg == 0x07);
+    dm_addr_reply(5, 5, 0x07, 5); MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    /* Disable not confirmed. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    now += 70; MotorBenchTask(); now += 70; MotorBenchTask();
+    CHECK(disable_count[0] == 3);
+    now += 70; MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    /* Write mailbox never completes before deadline. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    now += 70; MotorBenchTask(); now += 70; MotorBenchTask();
+    dm_addr_feedback(4, 4);
+    hold_addr_write[0] = 1;
+    MotorBenchTask();
+    CHECK(addr_write_count[0] == 3);
+    now += 70; MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    hold_addr_write[0] = 0;
+    pending_tx[0] = 0;
+    /* Write transmit failure. */
+    fail_addr_write[0] = 1;
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    now += 70; MotorBenchTask(); now += 70; MotorBenchTask();
+    dm_addr_feedback(4, 4); MotorBenchTask();
+    CHECK(addr_write_count[0] == 3);
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    fail_addr_write[0] = 0;
+    /* Readback returns wrong ESC_ID. */
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    now += 70; MotorBenchTask(); now += 70; MotorBenchTask();
+    dm_addr_feedback(4, 4); MotorBenchTask();
+    CHECK(addr_write_count[0] == 4);
+    MotorBenchTask();
+    CHECK(address_last_id == 5 && address_last_reg == 0x08 && address_last_dlc == 4);
+    dm_addr_reply(4, 5, 0x08, 6); MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 14);
+    /* Channel enabled mid-flow aborts before write. */
+    DJIMotorInstance *guard = make_motor(0, 1, 7);
+    (void)guard;
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 12);
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    MotorBenchTask();
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    print_wire("DM_ADDR_ERROR_WIRE");
+
+    /* Enabled channel blocks start; active address blocks scan and second address. */
+    usb_output_len = 0;
+    receive_hex("${buildDmAddressSet(1, 1, 2).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    CHECK(MotorBenchSetEnable(0, 0) == MB_OK);
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 12);
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    receive_hex("${buildDmScanStart(1, 1, 1).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 12 && CANGetFilterFree(&hcan2) == 14);
+    receive_hex("${buildDmAddressCancel().toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13 && hardware_filters[1].FilterActivation == CAN_FILTER_DISABLE);
+    receive_hex("${buildDmAddressCancel().toString('hex')}");
+    print_wire("DM_ADDR_BUSY_WIRE");
+
+    /* Cancel before write and cancel after write queued (verification incomplete). */
+    usb_output_len = 0;
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    receive_hex("${buildDmAddressCancel().toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    receive_hex("${buildDmAddressSet(1, 4, 5).toString('hex')}");
+    dm_addr_reply(4, 4, 0x07, 4); MotorBenchTask();
+    now += 70; MotorBenchTask(); now += 70; MotorBenchTask();
+    dm_addr_feedback(4, 4); MotorBenchTask();
+    receive_hex("${buildDmAddressCancel().toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan1) == 13);
+    print_wire("DM_ADDR_CANCEL_WIRE");
+
+    /* Link loss aborts an active address flow and restores its filter. */
+    receive_hex("${buildDmAddressSet(2, 1, 2).toString('hex')}");
+    CHECK(CANGetFilterFree(&hcan2) == 13);
+    usb_output_len = 0;
+    for (unsigned i = 0; i < 160; i++) DaemonTask();
+    CHECK(CANGetFilterFree(&hcan2) == 14 && hardware_filters[14].FilterActivation == CAN_FILTER_DISABLE);
+    if (!failures) puts("PASS DM address: verified RAM change and change-back, stage failures, cancel, busy, filter restore and link loss");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "uart-heartbeat")) {
         UART_HandleTypeDef uart = { .gState = HAL_UART_STATE_READY };
@@ -1541,6 +1755,7 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 2 && !strcmp(argv[1], "feeder-steps")) return feeder_steps();
     if (argc == 2 && !strcmp(argv[1], "dm-scan")) return dm_scan();
+    if (argc == 2 && !strcmp(argv[1], "dm-address")) return dm_address();
     if (argc == 5 && !strcmp(argv[1], "position")) return position_control(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "rx")) return receive_add(argv[2], argv[3]);
     if (argc == 4 && (!strcmp(argv[1], "reset") || !strcmp(argv[1], "reset-split"))) {
@@ -2134,6 +2349,53 @@ int main(void) {
     assert.equal(busy.length, 1);
     assert.deepEqual([busy[0].result, busy[0].state, busy[0].bus], [MBResult.BUSY, DmScanState.ERROR, 1]);
     process.stdout.write(output.split('\n').filter(line => !line.includes('_WIRE')).join('\n') + '\n');
+  } catch (error) {
+    failed = true;
+    process.stderr.write(error.stderr?.length ? error.stderr : (error.stdout?.length ? error.stdout : error.message));
+  }
+  try {
+    const output = execFileSync(exe, ['dm-address'], { env, encoding: 'utf8', stdio: 'pipe' });
+    const wires = {};
+    for (const line of output.split('\n')) {
+      const m = line.match(/^(DM_ADDR_[A-Z_]+) ([0-9a-f]+)/);
+      if (m) wires[m[1]] = new FrameParser().push(Buffer.from(m[2], 'hex'));
+    }
+    const reports = (tag) => (wires[tag] || []).filter(f => f.type === FrameType.DM_ADDRESS_REPORT).map(f => {
+      const r = parseDmAddressReport(f.payload);
+      assert.ok(r, `${tag} address report must parse`);
+      return r;
+    });
+    const ok = reports('DM_ADDR_OK_WIRE');
+    assert.equal(ok.length, 2, 'CHECKING + VERIFIED');
+    assert.deepEqual(ok.map(r => [r.result, r.state, r.detail, r.stage, r.bus, r.oldId, r.newId, r.masterId, r.replyId]),
+      [
+        [0, DmAddressState.CHECKING, 0, 1, 1, 2, 3, 0, 0],
+        [0, DmAddressState.VERIFIED, 0, 5, 1, 2, 3, 2, 2],
+      ]);
+    const back = reports('DM_ADDR_BACK_WIRE');
+    assert.deepEqual(back.map(r => [r.result, r.state, r.detail, r.stage, r.oldId, r.newId, r.masterId, r.replyId]),
+      [[0, DmAddressState.CHECKING, 0, 1, 3, 2, 0, 0], [0, DmAddressState.VERIFIED, 0, 5, 3, 2, 2, 2]]);
+    const bad = reports('DM_ADDR_BAD_WIRE');
+    assert.equal(bad.length, 1);
+    assert.deepEqual([bad[0].result, bad[0].state, bad[0].detail, bad[0].stage, bad[0].oldId, bad[0].newId],
+      [MBResult.BAD_PARAM, DmAddressState.ERROR, 0, 1, 5, 5]);
+    const errors = reports('DM_ADDR_ERROR_WIRE').filter(r => r.state === DmAddressState.ERROR);
+    assert.deepEqual(errors.map(r => r.detail), [1, 2, 2, 3, 4, 6, 5, 7, 8]);
+    assert.ok(errors.every(r => r.result === MBResult.DM_ADDRESS && r.oldId === 4 && r.newId === 5));
+    assert.deepEqual(errors.map(r => r.stage), [1, 1, 1, 2, 3, 4, 4, 5, 2]);
+    const busyFrames = wires['DM_ADDR_BUSY_WIRE'] || [];
+    const busyAddr = busyFrames.filter(f => f.type === FrameType.DM_ADDRESS_REPORT).map(f => parseDmAddressReport(f.payload));
+    assert.deepEqual(busyAddr.filter(r => r.result === MBResult.BUSY).map(r => [r.state, r.detail, r.oldId, r.newId]),
+      [[DmAddressState.ERROR, 8, 1, 2], [DmAddressState.ERROR, 0, 4, 5]]);
+    assert.deepEqual(busyAddr.filter(r => r.state === DmAddressState.CANCELED).map(r => [r.detail, r.bus, r.stage]),
+      [[10, 1, 1], [0, 0, 0]]);
+    const busyScan = busyFrames.filter(f => f.type === FrameType.DM_SCAN_REPORT).map(f => parseDmScanReport(f.payload));
+    assert.equal(busyScan.length, 1);
+    assert.deepEqual([busyScan[0].result, busyScan[0].state, busyScan[0].bus], [MBResult.BUSY, DmScanState.ERROR, 1]);
+    const cancel = reports('DM_ADDR_CANCEL_WIRE');
+    assert.deepEqual(cancel.filter(r => r.state === DmAddressState.CANCELED).map(r => r.detail), [10, 11]);
+    assert.deepEqual(cancel.filter(r => r.state === DmAddressState.CANCELED).map(r => r.stage), [2, 5]);
+    process.stdout.write(output);
   } catch (error) {
     failed = true;
     process.stderr.write(error.stderr?.length ? error.stderr : (error.stdout?.length ? error.stdout : error.message));

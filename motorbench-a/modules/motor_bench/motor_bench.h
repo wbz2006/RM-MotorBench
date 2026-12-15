@@ -35,7 +35,7 @@
 
 /** 固件版本号,随心跳应答上报给上位机 */
 #define MB_FW_VERSION_MAJOR 1
-#define MB_FW_VERSION_MINOR 28
+#define MB_FW_VERSION_MINOR 29
 
 /* Heartbeat flags bits 5-6 identify the compiled board; 0 means unknown. */
 #if defined(STM32F427xx)
@@ -100,6 +100,7 @@ typedef enum
     MB_ERR_FEEDBACK_UNAVAILABLE = 8, /* Missing, offline or invalid position feedback. */
     MB_ERR_POSITION_RANGE = 9,  /* Relative target or physical position span exceeded. */
     MB_ERR_BUSY = 11,           /* 驱动/扫描/地址变更需要空闲状态 */
+    MB_ERR_DM_ADDRESS = 12,     /* 达妙地址变更运行中失败，具体原因见 report.detail */
 } MB_Result_e;
 
 /* 达妙主动扫描:标准设备地址范围、单步读取超时与事件状态 */
@@ -111,6 +112,37 @@ typedef enum
 #define MB_DM_SCAN_STATE_DONE 3u
 #define MB_DM_SCAN_STATE_CANCELED 4u
 #define MB_DM_SCAN_STATE_ERROR 5u
+
+/* 达妙临时地址变更(RAM):仅 1..15,先确认源/目标/停驱再写入并读回校验,不保存 Flash */
+#define MB_DM_ADDRESS_ID_MIN 1u
+#define MB_DM_ADDRESS_ID_MAX 15u
+#define MB_DM_ADDRESS_STEP_TIMEOUT_MS 70u
+#define MB_DM_ADDRESS_WRITE_TIMEOUT_MS 70u
+#define MB_DM_ADDRESS_STATE_CHECKING 1u
+#define MB_DM_ADDRESS_STATE_VERIFIED 2u
+#define MB_DM_ADDRESS_STATE_CANCELED 3u
+#define MB_DM_ADDRESS_STATE_ERROR 4u
+#define MB_DM_ADDRESS_STAGE_SOURCE 1u
+#define MB_DM_ADDRESS_STAGE_TARGET 2u
+#define MB_DM_ADDRESS_STAGE_DISABLE 3u
+#define MB_DM_ADDRESS_STAGE_WRITE 4u
+#define MB_DM_ADDRESS_STAGE_VERIFY 5u
+
+typedef enum
+{
+    MB_DM_ADDRESS_DETAIL_NONE = 0,
+    MB_DM_ADDRESS_DETAIL_SOURCE_NO_REPLY = 1,
+    MB_DM_ADDRESS_DETAIL_MASTER_CONFLICT = 2,
+    MB_DM_ADDRESS_DETAIL_TARGET_IN_USE = 3,
+    MB_DM_ADDRESS_DETAIL_DISABLE_UNCONFIRMED = 4,
+    MB_DM_ADDRESS_DETAIL_WRITE_FAILED = 5,
+    MB_DM_ADDRESS_DETAIL_WRITE_UNCONFIRMED = 6,
+    MB_DM_ADDRESS_DETAIL_VERIFY_FAILED = 7,
+    MB_DM_ADDRESS_DETAIL_STATE_CHANGED = 8,
+    MB_DM_ADDRESS_DETAIL_TX_FAILED = 9,
+    MB_DM_ADDRESS_DETAIL_CANCELED = 10,
+    MB_DM_ADDRESS_DETAIL_CANCELED_VERIFY_ID = 11,
+} MB_DmAddressDetail_e;
 
 /** 帧类型 */
 typedef enum
@@ -139,6 +171,8 @@ typedef enum
     MB_FRAME_MOTOR_UNBIND = 0x0C, /* 解绑通道(释放 is_used,否则无法改绑) */
     MB_FRAME_DM_SCAN_START = 0x13,  /* 主动扫描达妙 Master 寄存器 */
     MB_FRAME_DM_SCAN_CANCEL = 0x14, /* 取消正在进行的达妙扫描 */
+    MB_FRAME_DM_ADDRESS_SET = 0x15,    /* 请求临时修改达妙设备 ID(RAM)并校验 */
+    MB_FRAME_DM_ADDRESS_CANCEL = 0x16, /* 取消正在进行的达妙地址变更 */
     MB_FRAME_LOOP_SET = 0x0D,     /* channel_id, loop_mask; stop and change bound channel */
     MB_FRAME_POSITION_STEP = 0x0E, /* channel, request_id(u16), delta_output_deg(float) */
     MB_FRAME_TELEMETRY = 0x81,    /* 板端遥测上报(仅板端发出) */
@@ -150,6 +184,7 @@ typedef enum
     MB_FRAME_LOOP_SET_ACK = 0x8E,    /* channel_id, requested loop_mask, result */
     MB_FRAME_POSITION_STEP_ACK = 0x8F, /* channel, request_id(u16), result, target(float) */
     MB_FRAME_DM_SCAN_REPORT = 0x92,  /* 达妙扫描进度/结果 */
+    MB_FRAME_DM_ADDRESS_REPORT = 0x93, /* 达妙临时地址变更进度/最终结果 */
 } MB_FrameType_e;
 
 /** 支持的电机种类,与 motor_def.h / 各驱动一一对应 */
@@ -266,6 +301,29 @@ typedef struct __attribute__((packed))
     uint16_t reply_id;   /* FOUND 时实际应答帧 ID */
     uint8_t dlc;         /* 本次探测 DLC: 4 或 8 */
 } MB_DmScanReport_s;
+
+/** 达妙临时地址变更请求体,3 字节:总线 1/2、原 ID、新 ID(均 1..15 且不同) */
+typedef struct __attribute__((packed))
+{
+    uint8_t can_bus;
+    uint8_t old_id;
+    uint8_t new_id;
+} MB_DmAddressSetReq_s;
+
+/** 达妙临时地址变更报告体,12 字节 */
+typedef struct __attribute__((packed))
+{
+    uint8_t result;     /* MB_Result_e: 接收/成功/取消为 OK,失败为错误码 */
+    uint8_t state;      /* MB_DM_ADDRESS_STATE_* */
+    uint8_t detail;     /* MB_DmAddressDetail_e 具体失败/取消原因 */
+    uint8_t stage;      /* MB_DM_ADDRESS_STAGE_* 当前或失败阶段 */
+    uint8_t bus;        /* 1=CAN1 2=CAN2; 0=无活动流程的取消确认 */
+    uint8_t old_id;
+    uint8_t new_id;
+    uint8_t reserved;
+    uint16_t master_id; /* 源电机确认的 Master ID(0 有效) */
+    uint16_t reply_id;  /* 最近一次应答帧 ID */
+} MB_DmAddressReport_s;
 
 /** 单通道遥测,21 字节 */
 typedef struct
@@ -516,6 +574,18 @@ _Static_assert(offsetof(MB_PidReport_s, loop_kd_x100) == 16, "pidrep kd @16");
 _Static_assert(offsetof(MB_PidReport_s, loop_maxout) == 22, "pidrep maxout @22");
 _Static_assert(offsetof(MB_PidReport_s, loop_intlim) == 34, "pidrep intlim @34");
 _Static_assert(offsetof(MB_PidReport_s, loop_improve) == 46, "pidrep improve @46");
+
+_Static_assert(sizeof(MB_DmAddressSetReq_s) == 3, "dm address set req must be 3 bytes");
+_Static_assert(sizeof(MB_DmAddressReport_s) == 12, "dm address report must be 12 bytes");
+_Static_assert(offsetof(MB_DmAddressReport_s, result) == 0, "dm address report result @0");
+_Static_assert(offsetof(MB_DmAddressReport_s, state) == 1, "dm address report state @1");
+_Static_assert(offsetof(MB_DmAddressReport_s, detail) == 2, "dm address report detail @2");
+_Static_assert(offsetof(MB_DmAddressReport_s, stage) == 3, "dm address report stage @3");
+_Static_assert(offsetof(MB_DmAddressReport_s, bus) == 4, "dm address report bus @4");
+_Static_assert(offsetof(MB_DmAddressReport_s, old_id) == 5, "dm address report old_id @5");
+_Static_assert(offsetof(MB_DmAddressReport_s, new_id) == 6, "dm address report new_id @6");
+_Static_assert(offsetof(MB_DmAddressReport_s, master_id) == 8, "dm address report master_id @8");
+_Static_assert(offsetof(MB_DmAddressReport_s, reply_id) == 10, "dm address report reply_id @10");
 
 _Static_assert(offsetof(MB_TelemetryFrame_s, head) == 0, "tm head @0");
 _Static_assert(offsetof(MB_TelemetryFrame_s, type) == 1, "tm type @1");

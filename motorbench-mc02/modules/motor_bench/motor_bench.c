@@ -127,6 +127,27 @@ typedef struct
 
 static MotorBenchDmScanState_s mb_dm_scan;     /* 达妙主动扫描状态(异步) */
 
+typedef struct
+{
+    uint8_t active;
+    uint8_t bus;
+    uint8_t old_id;
+    uint8_t new_id;
+    uint8_t stage;
+    uint8_t dlc;
+    uint8_t responded;
+    uint8_t write_queued;
+    uint32_t probe_start_ms;
+    uint32_t write_start_ms;
+    uint32_t write_mailbox;
+    uint32_t reply_value;
+    uint16_t master_id;
+    uint16_t reply_id;
+    CAN_HandleTypeDef *handle;
+} MotorBenchDmAddressState_s;
+
+static MotorBenchDmAddressState_s mb_dm_address; /* 达妙临时地址变更状态(异步) */
+
 /* ============================================================
  * USB 发送环形队列
  *
@@ -409,6 +430,10 @@ static void MotorBenchSendDmScanReport(uint8_t result, uint8_t state,
     uint8_t bus, uint8_t first_id, uint8_t last_id, uint8_t current_id,
     uint8_t found_count, uint16_t master_id, uint16_t reply_id, uint8_t dlc);
 static void MotorBenchDmScanFinish(uint8_t result, uint8_t state);
+static void MotorBenchDmAddressTask(void);
+static void MotorBenchDmAddressAbort(void);
+static void MotorBenchHandleDmAddressSet(const uint8_t *payload, uint16_t payload_len);
+static void MotorBenchHandleDmAddressCancel(void);
 /*
  * 这两个函数定义在文件后半部分,但 MotorBenchBind / MotorBenchUnbind
  * 需要提前调用它们来清残留参考值,故在此前置声明。
@@ -432,6 +457,7 @@ void MotorBenchInit(void *handle)
     mb_inventory_used = 0;
     mb_tx_seq = 0;
     memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
+    memset(&mb_dm_address, 0, sizeof(mb_dm_address));
 
     if (handle)
     {
@@ -475,6 +501,7 @@ void MotorBenchInitUSB(void)
     mb_inventory_used = 0;
     mb_tx_seq = 0;
     memset(&mb_dm_scan, 0, sizeof(mb_dm_scan));
+    memset(&mb_dm_address, 0, sizeof(mb_dm_address));
 
     USB_Init_Config_s usb_config = {
         .tx_cbk = MotorBenchUsbTxCallback,
@@ -1733,6 +1760,12 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
         case MB_FRAME_DM_SCAN_CANCEL:
             MotorBenchHandleDmScanCancel();
             break;
+        case MB_FRAME_DM_ADDRESS_SET:
+            MotorBenchHandleDmAddressSet(payload, payload_len);
+            break;
+        case MB_FRAME_DM_ADDRESS_CANCEL:
+            MotorBenchHandleDmAddressCancel();
+            break;
         case MB_FRAME_MOTOR_ADD:
             MotorBenchHandleAdd(payload, payload_len);
             break;
@@ -1931,7 +1964,7 @@ static void MotorBenchHandleDmScanStart(const uint8_t *payload, uint16_t payload
             bus_out, first_out, last_out, 0, 0, 0, 0, 0);
         return;
     }
-    if (mb_dm_scan.active)
+    if (mb_dm_scan.active || mb_dm_address.active)
     {
         MotorBenchSendDmScanReport(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR,
             req.can_bus, req.first_id, req.last_id, mb_dm_scan.current_id,
@@ -2029,6 +2062,384 @@ static void MotorBenchDmScanTask(void)
     mb_dm_scan.dlc = 4u;
     if (!MotorBenchDmScanProbe(mb_dm_scan.current_id, 4u))
         MotorBenchDmScanFinish(MB_ERR_BUSY, MB_DM_SCAN_STATE_ERROR);
+}
+
+
+/* ---------------- 达妙临时地址变更(RAM) ---------------- */
+
+static uint8_t MotorBenchAnyChannelEnabled(void)
+{
+    for (uint8_t i = 0; i < MB_CHANNEL_MAX; i++)
+        if (mb_channels[i].is_used && mb_channels[i].status_bit_enable)
+            return 1;
+    return 0;
+}
+
+static void MotorBenchSendDmAddressReport(uint8_t result, uint8_t state, uint8_t detail,
+    uint8_t stage, uint8_t bus, uint8_t old_id, uint8_t new_id,
+    uint16_t master_id, uint16_t reply_id)
+{
+    MB_DmAddressReport_s rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.result = result;
+    rep.state = state;
+    rep.detail = detail;
+    rep.stage = stage;
+    rep.bus = bus;
+    rep.old_id = old_id;
+    rep.new_id = new_id;
+    rep.master_id = master_id;
+    rep.reply_id = reply_id;
+    MotorBenchSendTypedFrame(MB_FRAME_DM_ADDRESS_REPORT, (const uint8_t *)&rep, (uint8_t)sizeof(rep));
+}
+
+static uint8_t MotorBenchDmAddressProbe(uint8_t id, uint8_t dlc, uint8_t reg)
+{
+    CANInstance req;
+    memset(&req, 0, sizeof(req));
+    req.can_handle = mb_dm_address.handle;
+    req.tx_id = 0x7FFu;
+    req.txconf.StdId = 0x7FFu;
+    req.txconf.IDE = CAN_ID_STD;
+    req.txconf.RTR = CAN_RTR_DATA;
+    req.txconf.DLC = dlc;
+    req.tx_buff[0] = (uint8_t)(id & 0xFFu);
+    req.tx_buff[1] = (uint8_t)((id >> 8) & 0x07u);
+    req.tx_buff[2] = 0x33u;
+    req.tx_buff[3] = reg;
+    mb_dm_address.responded = 0;
+    mb_dm_address.reply_value = 0;
+    mb_dm_address.reply_id = 0;
+    uint8_t ok = CANTransmit(&req, 0);
+    mb_dm_address.probe_start_ms = HAL_GetTick();
+    return ok;
+}
+
+static uint8_t MotorBenchDmAddressDisable(uint8_t id)
+{
+    CANInstance req;
+    memset(&req, 0, sizeof(req));
+    req.can_handle = mb_dm_address.handle;
+    req.tx_id = id;
+    req.txconf.StdId = id;
+    req.txconf.IDE = CAN_ID_STD;
+    req.txconf.RTR = CAN_RTR_DATA;
+    req.txconf.DLC = 8u;
+    memset(req.tx_buff, 0xFF, 7);
+    req.tx_buff[7] = 0xFDu;
+    mb_dm_address.responded = 0;
+    mb_dm_address.reply_value = 0;
+    mb_dm_address.reply_id = 0;
+    uint8_t ok = CANTransmit(&req, 0);
+    mb_dm_address.probe_start_ms = HAL_GetTick();
+    return ok;
+}
+
+static uint8_t MotorBenchDmAddressWrite(uint8_t old_id, uint8_t new_id)
+{
+    CANInstance req;
+    memset(&req, 0, sizeof(req));
+    req.can_handle = mb_dm_address.handle;
+    req.tx_id = 0x7FFu;
+    req.txconf.StdId = 0x7FFu;
+    req.txconf.IDE = CAN_ID_STD;
+    req.txconf.RTR = CAN_RTR_DATA;
+    req.txconf.DLC = 8u;
+    req.tx_buff[0] = old_id;
+    req.tx_buff[1] = 0u;
+    req.tx_buff[2] = 0x55u;
+    req.tx_buff[3] = 0x08u;
+    req.tx_buff[4] = new_id;
+    mb_dm_address.responded = 0;
+    mb_dm_address.reply_value = 0;
+    mb_dm_address.reply_id = 0;
+    uint8_t ok = CANTransmit(&req, 0);
+    mb_dm_address.write_mailbox = req.tx_mailbox;
+    mb_dm_address.write_start_ms = HAL_GetTick();
+    return ok;
+}
+
+static void MotorBenchDmAddressRxCallback(CAN_HandleTypeDef *can_handle, uint32_t std_id,
+                                          uint8_t dlc, const uint8_t *data)
+{
+    if (!mb_dm_address.active || mb_dm_address.responded || !data)
+        return;
+    if (can_handle != mb_dm_address.handle || dlc != 8u || std_id > 0x7ffu)
+        return;
+    if ((uint32_t)(HAL_GetTick() - mb_dm_address.probe_start_ms) > MB_DM_ADDRESS_STEP_TIMEOUT_MS)
+        return;
+    if (mb_dm_address.stage == MB_DM_ADDRESS_STAGE_SOURCE ||
+        mb_dm_address.stage == MB_DM_ADDRESS_STAGE_TARGET)
+    {
+        uint8_t id = mb_dm_address.stage == MB_DM_ADDRESS_STAGE_SOURCE
+            ? mb_dm_address.old_id : mb_dm_address.new_id;
+        if (data[0] != (uint8_t)(id & 0xffu) || data[1] != (uint8_t)((id >> 8) & 0x07u) ||
+            data[2] != 0x33u || data[3] != 0x07u)
+            return;
+        uint32_t value = (uint32_t)data[4] | ((uint32_t)data[5] << 8) |
+                         ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
+        if (value > 0x7ffu)
+            return;
+        mb_dm_address.reply_value = value;
+        mb_dm_address.reply_id = (uint16_t)std_id;
+        mb_dm_address.responded = 1;
+    }
+    else if (mb_dm_address.stage == MB_DM_ADDRESS_STAGE_DISABLE)
+    {
+        if (std_id != mb_dm_address.master_id || data[0] != mb_dm_address.old_id)
+            return;
+        mb_dm_address.reply_value = 0;
+        mb_dm_address.reply_id = (uint16_t)std_id;
+        mb_dm_address.responded = 1;
+    }
+    else if (mb_dm_address.stage == MB_DM_ADDRESS_STAGE_VERIFY)
+    {
+        if (std_id != mb_dm_address.master_id)
+            return;
+        uint8_t id = mb_dm_address.new_id;
+        if (data[0] != (uint8_t)(id & 0xffu) || data[1] != (uint8_t)((id >> 8) & 0x07u) ||
+            data[2] != 0x33u || data[3] != 0x08u)
+            return;
+        uint32_t value = (uint32_t)data[4] | ((uint32_t)data[5] << 8) |
+                         ((uint32_t)data[6] << 16) | ((uint32_t)data[7] << 24);
+        if (value > 0x7ffu)
+            return;
+        mb_dm_address.reply_value = value;
+        mb_dm_address.reply_id = (uint16_t)std_id;
+        mb_dm_address.responded = 1;
+    }
+}
+
+static void MotorBenchDmAddressFinish(uint8_t result, uint8_t state, uint8_t detail)
+{
+    if (!mb_dm_address.active)
+        return;
+    CANStopScanFilter(mb_dm_address.handle);
+    mb_dm_address.active = 0;
+    MotorBenchSendDmAddressReport(result, state, detail, mb_dm_address.stage,
+        mb_dm_address.bus, mb_dm_address.old_id, mb_dm_address.new_id,
+        mb_dm_address.master_id, mb_dm_address.reply_id);
+    memset(&mb_dm_address, 0, sizeof(mb_dm_address));
+}
+
+static void MotorBenchDmAddressAbort(void)
+{
+    if (!mb_dm_address.active)
+        return;
+    CANStopScanFilter(mb_dm_address.handle);
+    memset(&mb_dm_address, 0, sizeof(mb_dm_address));
+}
+
+static void MotorBenchHandleDmAddressSet(const uint8_t *payload, uint16_t payload_len)
+{
+    MB_DmAddressSetReq_s req;
+    memset(&req, 0, sizeof(req));
+    if (payload_len == sizeof(req))
+        memcpy(&req, payload, sizeof(req));
+    uint8_t bus_out = (req.can_bus == 1u || req.can_bus == 2u) ? req.can_bus : 0u;
+    uint8_t old_out = req.old_id <= MB_DM_ADDRESS_ID_MAX ? req.old_id : 0u;
+    uint8_t new_out = req.new_id <= MB_DM_ADDRESS_ID_MAX ? req.new_id : 0u;
+    if (payload_len != sizeof(req) ||
+        (req.can_bus != 1u && req.can_bus != 2u) ||
+        req.old_id < MB_DM_ADDRESS_ID_MIN || req.old_id > MB_DM_ADDRESS_ID_MAX ||
+        req.new_id < MB_DM_ADDRESS_ID_MIN || req.new_id > MB_DM_ADDRESS_ID_MAX ||
+        req.old_id == req.new_id)
+    {
+        MotorBenchSendDmAddressReport(MB_ERR_BAD_PARAM, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_NONE, MB_DM_ADDRESS_STAGE_SOURCE,
+            bus_out, old_out, new_out, 0, 0);
+        return;
+    }
+    if (mb_dm_scan.active || mb_dm_address.active)
+    {
+        MotorBenchSendDmAddressReport(MB_ERR_BUSY, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_NONE, MB_DM_ADDRESS_STAGE_SOURCE,
+            req.can_bus, req.old_id, req.new_id, 0, 0);
+        return;
+    }
+    if (MotorBenchAnyChannelEnabled())
+    {
+        MotorBenchSendDmAddressReport(MB_ERR_BUSY, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_STATE_CHANGED, MB_DM_ADDRESS_STAGE_SOURCE,
+            req.can_bus, req.old_id, req.new_id, 0, 0);
+        return;
+    }
+    CAN_HandleTypeDef *handle = req.can_bus == 1u ? &hcan1 : &hcan2;
+    if (!CANStartScanFilter(handle, MotorBenchDmAddressRxCallback))
+    {
+        MotorBenchSendDmAddressReport(MB_ERR_NO_RESOURCE, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_NONE, MB_DM_ADDRESS_STAGE_SOURCE,
+            req.can_bus, req.old_id, req.new_id, 0, 0);
+        return;
+    }
+    memset(&mb_dm_address, 0, sizeof(mb_dm_address));
+    mb_dm_address.active = 1;
+    mb_dm_address.bus = req.can_bus;
+    mb_dm_address.old_id = req.old_id;
+    mb_dm_address.new_id = req.new_id;
+    mb_dm_address.stage = MB_DM_ADDRESS_STAGE_SOURCE;
+    mb_dm_address.dlc = 4u;
+    mb_dm_address.handle = handle;
+    if (!MotorBenchDmAddressProbe(mb_dm_address.old_id, 4u, 0x07u))
+    {
+        MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_TX_FAILED);
+        return;
+    }
+    MotorBenchSendDmAddressReport(MB_OK, MB_DM_ADDRESS_STATE_CHECKING,
+        MB_DM_ADDRESS_DETAIL_NONE, MB_DM_ADDRESS_STAGE_SOURCE,
+        req.can_bus, req.old_id, req.new_id, 0, 0);
+}
+
+static void MotorBenchHandleDmAddressCancel(void)
+{
+    if (!mb_dm_address.active)
+    {
+        MotorBenchSendDmAddressReport(MB_OK, MB_DM_ADDRESS_STATE_CANCELED,
+            MB_DM_ADDRESS_DETAIL_NONE, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    uint8_t detail = mb_dm_address.write_queued
+        ? MB_DM_ADDRESS_DETAIL_CANCELED_VERIFY_ID
+        : MB_DM_ADDRESS_DETAIL_CANCELED;
+    MotorBenchDmAddressFinish(MB_OK, MB_DM_ADDRESS_STATE_CANCELED, detail);
+}
+
+static void MotorBenchDmAddressTask(void)
+{
+    if (!mb_dm_address.active)
+        return;
+    if (MotorBenchAnyChannelEnabled())
+    {
+        uint8_t detail = mb_dm_address.write_queued
+            ? MB_DM_ADDRESS_DETAIL_VERIFY_FAILED
+            : MB_DM_ADDRESS_DETAIL_STATE_CHANGED;
+        MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR, detail);
+        return;
+    }
+
+    if (mb_dm_address.stage == MB_DM_ADDRESS_STAGE_WRITE)
+    {
+        uint32_t elapsed = (uint32_t)(HAL_GetTick() - mb_dm_address.write_start_ms);
+        if (HAL_CAN_IsTxMessagePending(mb_dm_address.handle, mb_dm_address.write_mailbox))
+        {
+            if (elapsed >= MB_DM_ADDRESS_WRITE_TIMEOUT_MS)
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_WRITE_UNCONFIRMED);
+            return;
+        }
+        mb_dm_address.stage = MB_DM_ADDRESS_STAGE_VERIFY;
+        mb_dm_address.dlc = 4u;
+        if (!MotorBenchDmAddressProbe(mb_dm_address.new_id, 4u, 0x08u))
+            MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                MB_DM_ADDRESS_DETAIL_VERIFY_FAILED);
+        return;
+    }
+
+    if (mb_dm_address.responded)
+    {
+        switch (mb_dm_address.stage)
+        {
+        case MB_DM_ADDRESS_STAGE_SOURCE:
+            mb_dm_address.master_id = (uint16_t)mb_dm_address.reply_value;
+            if (mb_dm_address.reply_value == 0x7ffu ||
+                mb_dm_address.reply_id != mb_dm_address.reply_value)
+            {
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_MASTER_CONFLICT);
+                return;
+            }
+            mb_dm_address.stage = MB_DM_ADDRESS_STAGE_TARGET;
+            mb_dm_address.dlc = 4u;
+            if (!MotorBenchDmAddressProbe(mb_dm_address.new_id, 4u, 0x07u))
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_TX_FAILED);
+            return;
+        case MB_DM_ADDRESS_STAGE_TARGET:
+            MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                MB_DM_ADDRESS_DETAIL_TARGET_IN_USE);
+            return;
+        case MB_DM_ADDRESS_STAGE_DISABLE:
+            mb_dm_address.stage = MB_DM_ADDRESS_STAGE_WRITE;
+            if (!MotorBenchDmAddressWrite(mb_dm_address.old_id, mb_dm_address.new_id))
+            {
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_WRITE_FAILED);
+                return;
+            }
+            mb_dm_address.write_queued = 1;
+            return;
+        case MB_DM_ADDRESS_STAGE_VERIFY:
+            if (mb_dm_address.reply_value != mb_dm_address.new_id)
+            {
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_VERIFY_FAILED);
+                return;
+            }
+            MotorBenchDmAddressFinish(MB_OK, MB_DM_ADDRESS_STATE_VERIFIED,
+                MB_DM_ADDRESS_DETAIL_NONE);
+            return;
+        default:
+            MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                MB_DM_ADDRESS_DETAIL_STATE_CHANGED);
+            return;
+        }
+    }
+
+    uint32_t elapsed = (uint32_t)(HAL_GetTick() - mb_dm_address.probe_start_ms);
+    if (elapsed < MB_DM_ADDRESS_STEP_TIMEOUT_MS)
+        return;
+    switch (mb_dm_address.stage)
+    {
+    case MB_DM_ADDRESS_STAGE_SOURCE:
+        if (mb_dm_address.dlc == 4u)
+        {
+            mb_dm_address.dlc = 8u;
+            if (!MotorBenchDmAddressProbe(mb_dm_address.old_id, 8u, 0x07u))
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_TX_FAILED);
+        }
+        else
+            MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                MB_DM_ADDRESS_DETAIL_SOURCE_NO_REPLY);
+        return;
+    case MB_DM_ADDRESS_STAGE_TARGET:
+        if (mb_dm_address.dlc == 4u)
+        {
+            mb_dm_address.dlc = 8u;
+            if (!MotorBenchDmAddressProbe(mb_dm_address.new_id, 8u, 0x07u))
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_TX_FAILED);
+        }
+        else
+        {
+            mb_dm_address.stage = MB_DM_ADDRESS_STAGE_DISABLE;
+            if (!MotorBenchDmAddressDisable(mb_dm_address.old_id))
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_TX_FAILED);
+        }
+        return;
+    case MB_DM_ADDRESS_STAGE_DISABLE:
+        MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_DISABLE_UNCONFIRMED);
+        return;
+    case MB_DM_ADDRESS_STAGE_VERIFY:
+        if (mb_dm_address.dlc == 4u)
+        {
+            mb_dm_address.dlc = 8u;
+            if (!MotorBenchDmAddressProbe(mb_dm_address.new_id, 8u, 0x08u))
+                MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                    MB_DM_ADDRESS_DETAIL_VERIFY_FAILED);
+        }
+        else
+            MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+                MB_DM_ADDRESS_DETAIL_VERIFY_FAILED);
+        return;
+    default:
+        MotorBenchDmAddressFinish(MB_ERR_DM_ADDRESS, MB_DM_ADDRESS_STATE_ERROR,
+            MB_DM_ADDRESS_DETAIL_STATE_CHANGED);
+        return;
+    }
 }
 
 static void MotorBenchSendTypedFrame(uint8_t type, const uint8_t *body, uint8_t body_len)
@@ -2391,6 +2802,7 @@ static void MotorBenchSendHeartbeatAck(void)
 
 void MotorBenchTask(void)
 {
+    MotorBenchDmAddressTask();
     MotorBenchDmScanTask();
 
     /* Drivers latch STOP on feedback loss, even if feedback returned between
@@ -2726,6 +3138,7 @@ static void MotorBenchLinkLostCallback(void *owner_id)
 
     MotorBenchStopAll(); /* 安全动作:每次都必须执行,不受日志开关影响 */
     MotorBenchDmScanAbort(); /* 失联时归还临时扫描过滤器 */
+    MotorBenchDmAddressAbort(); /* 失联时中止地址流程并归还临时过滤器 */
     mb_link_online = 0;   /* 断开即关闭门闩,恢复后需重新握手 */
 
     /*

@@ -32,6 +32,15 @@ import {
   DmScanState,
   DM_SCAN_ID_MIN,
   DM_SCAN_ID_MAX,
+  buildDmAddressSet,
+  buildDmAddressCancel,
+  parseDmAddressReport,
+  DmAddressState,
+  DmAddressStage,
+  DmAddressDetail,
+  describeDmAddressDetail,
+  DM_ADDRESS_ID_MIN,
+  DM_ADDRESS_ID_MAX,
   buildUnbind,
   parseUnbindAck,
   parsePidReport,
@@ -3581,6 +3590,68 @@ console.log('\n== 42. DM discovery protocol and form fill ==');
     /'dmScan'/.test(server) && /case 'dmScanStart'/.test(server)
     && /case 'dmScanCancel'/.test(server) && /FrameType\.DM_SCAN_REPORT/.test(server)
     && /parseDmScanReport/.test(server) && /type:\s*'dmScanReport'/.test(server));
+}
+
+console.log('\n== 43. DM temporary address change protocol and recovery UI ==');
+{
+  check('DM address frame types match firmware',
+    FrameType.DM_ADDRESS_SET === 0x15 && FrameType.DM_ADDRESS_CANCEL === 0x16
+    && FrameType.DM_ADDRESS_REPORT === 0x93);
+  check('DM address ID range is 1..15', DM_ADDRESS_ID_MIN === 1 && DM_ADDRESS_ID_MAX === 15);
+  const start = new FrameParser().push(buildDmAddressSet(2, 3, 9))[0];
+  check('DM address set carries bus, old and new ID',
+    start.type === FrameType.DM_ADDRESS_SET && start.payload.length === 3
+    && start.payload[0] === 2 && start.payload[1] === 3 && start.payload[2] === 9);
+  const cancel = new FrameParser().push(buildDmAddressCancel())[0];
+  check('DM address cancel has empty payload',
+    cancel.type === FrameType.DM_ADDRESS_CANCEL && cancel.payload.length === 0);
+  for (const args of [[0,1,2],[3,1,2],[1,0,2],[1,1,16],[1,2,2],[1,1.5,2]]) {
+    let threw = false;
+    try { buildDmAddressSet(...args); } catch { threw = true; }
+    check(`invalid DM address request ${JSON.stringify(args)} is rejected`, threw);
+  }
+  const payload = Buffer.alloc(12);
+  payload[0] = MBResult.OK; payload[1] = DmAddressState.VERIFIED;
+  payload[2] = DmAddressDetail.NONE; payload[3] = DmAddressStage.VERIFY;
+  payload[4] = 2; payload[5] = 3; payload[6] = 9;
+  payload.writeUInt16LE(6, 8); payload.writeUInt16LE(6, 10);
+  const parsed = parseDmAddressReport(payload);
+  check('DM address report round-trips result and stage fields',
+    parsed && parsed.result === 0 && parsed.state === DmAddressState.VERIFIED
+    && parsed.detail === DmAddressDetail.NONE && parsed.stage === DmAddressStage.VERIFY
+    && parsed.bus === 2 && parsed.oldId === 3 && parsed.newId === 9
+    && parsed.masterId === 6 && parsed.replyId === 6);
+  const idleCancel = Buffer.from([0, DmAddressState.CANCELED, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  check('idle DM address cancel acknowledgement parses', parseDmAddressReport(idleCancel)?.bus === 0);
+  check('truncated DM address report is rejected', parseDmAddressReport(payload.subarray(0, 11)) === null);
+  const badState = Buffer.from(payload); badState[1] = 9;
+  check('DM address report rejects invalid state', parseDmAddressReport(badState) === null);
+  const badDetail = Buffer.from(payload); badDetail[2] = 99;
+  check('DM address report rejects invalid detail', parseDmAddressReport(badDetail) === null);
+  const badStage = Buffer.from(payload); badStage[3] = 9;
+  check('DM address report rejects invalid stage', parseDmAddressReport(badStage) === null);
+  const badBus = Buffer.from(payload); badBus[4] = 3;
+  check('DM address report rejects invalid bus', parseDmAddressReport(badBus) === null);
+  const sameId = Buffer.from(payload); sameId[6] = 3;
+  check('verified DM address report requires old != new', parseDmAddressReport(sameId) === null);
+  const badMaster = Buffer.from(payload); badMaster.writeUInt16LE(0x800, 8);
+  check('DM address report rejects non-11-bit master', parseDmAddressReport(badMaster) === null);
+  check('DM address failure result has explicit text',
+    MBResult.DM_ADDRESS === 12 && /地址变更失败/.test(MBResultText[MBResult.DM_ADDRESS]));
+  check('write/verify uncertainty tells user to rescan before changing back',
+    /重新扫描/.test(describeDmAddressDetail(DmAddressDetail.VERIFY_FAILED))
+    && /改回/.test(describeDmAddressDetail(DmAddressDetail.VERIFY_FAILED))
+    && /重新扫描/.test(describeDmAddressDetail(DmAddressDetail.WRITE_UNCONFIRMED))
+    && /重新扫描/.test(describeDmAddressDetail(DmAddressDetail.CANCELED_VERIFY_ID)));
+  check('known pre-write failures state no write happened',
+    /未写入/.test(describeDmAddressDetail(DmAddressDetail.SOURCE_NO_REPLY))
+    && /未写入/.test(describeDmAddressDetail(DmAddressDetail.MASTER_CONFLICT))
+    && /未写入/.test(describeDmAddressDetail(DmAddressDetail.TARGET_IN_USE))
+    && /未写入/.test(describeDmAddressDetail(DmAddressDetail.DISABLE_UNCONFIRMED))
+    && /未写入/.test(describeDmAddressDetail(DmAddressDetail.WRITE_FAILED)));
+  check('cancel before write states original ID unchanged',
+    /原设备 ID 未改变/.test(describeDmAddressDetail(DmAddressDetail.CANCELED)));
+
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : `${failures} FAILED`}`);
