@@ -148,6 +148,15 @@ static volatile uint16_t mb_usb_rx_len[MB_USB_RX_SLOTS];
 static volatile uint8_t mb_usb_rx_ready = 0;  /* 中断侧写指针 */
 static volatile uint8_t mb_usb_rx_taken = 0;  /* 任务侧读指针 */
 
+/*
+ * UART 流式重组:串口 IDLE/DMA 回调可能把一帧拆成两次读取(例如转接模块
+ * 或无线数传分段抵达)。这里保留尚未组成完整帧的尾部,与下一次回调拼接后
+ * 只把完整帧交给 MotorBenchDispatch,避免跨事件的分片被丢弃。
+ */
+#define MB_UART_STREAM_MAX (MB_RX_BUFF_SIZE + 5 + MB_PAYLOAD_MAX)
+static uint8_t mb_uart_stream[MB_UART_STREAM_MAX];
+static uint16_t mb_uart_stream_len = 0;
+
 /**
  * @brief 把数据压入 USB 发送队列
  * @return 1=成功 0=队列已满,丢弃
@@ -338,7 +347,12 @@ static uint8_t MotorBenchSend(uint8_t *buf, uint16_t size)
     {
         if (!mb_usart)
             return 0;
-        /* UART7 has RX DMA only. Keep IT data alive and serialize task/IRQ sends. */
+        /*
+         * Prefer TX DMA when the port has a TX DMA channel linked (MC02
+         * USART1); UART7 on the A board only has RX DMA, so keep IT there.
+         * Both paths keep the single static TX buffer alive until gState
+         * returns to READY and serialize task/IRQ sends.
+         */
         uint32_t primask = __get_PRIMASK();
         __disable_irq();
         if (!MotorBenchTxReady())
@@ -347,7 +361,10 @@ static uint8_t MotorBenchSend(uint8_t *buf, uint16_t size)
             return 0;
         }
         memcpy(mb_uart_tx_buffer, buf, size);
-        USARTSend(mb_usart, mb_uart_tx_buffer, size, USART_TRANSFER_IT);
+        USART_TRANSFER_MODE tx_mode = (mb_usart->usart_handle->hdmatx != NULL)
+                                          ? USART_TRANSFER_DMA
+                                          : USART_TRANSFER_IT;
+        USARTSend(mb_usart, mb_uart_tx_buffer, size, tx_mode);
         __set_PRIMASK(primask);
         return 1;
     }
@@ -368,6 +385,7 @@ static void MotorBenchRxCallback(void);
 static void MotorBenchUsbRxCallback(uint16_t len);
 static void MotorBenchLinkLostCallback(void *owner_id);
 static void MotorBenchDispatch(uint8_t *buf, uint16_t len);
+static void MotorBenchUartStreamFeed(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleHeartbeat(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleBind(uint8_t *buf, uint16_t len);
 static void MotorBenchHandleSetRef(uint8_t *buf, uint16_t len);
@@ -406,6 +424,7 @@ void MotorBenchInit(void *handle)
     memset(mb_channels, 0, sizeof(mb_channels));
     mb_inventory_used = 0;
     mb_tx_seq = 0;
+    mb_uart_stream_len = 0;
 
     if (handle)
     {
@@ -1498,15 +1517,17 @@ uint8_t MotorBenchAnyMotorOnline(void)
 static void MotorBenchRxCallback(void)
 {
     /*
-     * @note bsp/usart 的 HAL_UARTEx_RxEventCallback 只在回调后清空
-     *       [0, Size) 区间的字节,并不把实际接收长度传给模块,
-     *       因此这里只能按缓冲区大小上限做流式扫描。为避免上一次
-     *       更长帧留下的残留字节被误当成新命令:
-     *         1. 命令类帧要求上位机心跳在线(mb_link_online)才被接受;
-     *         2. 解析结束后清空整个缓冲区,消除残留。
+     * @note bsp/usart 已在回调前把本次 IDLE/DMA 实际接收长度写入
+     *       mb_usart->recv_len,这里只解析有效字节,避免把缓冲区尾部的
+     *       旧数据/零填充当成帧的一部分。个别调用方未设置 recv_len 时
+     *       仍回退到缓冲区大小。命令类帧还要求上位机心跳在线
+     *       (mb_link_online),解析结束后清空整个缓冲区消除残留。
      */
     DaemonReload(mb_link_daemon);
-    MotorBenchDispatch(mb_usart->recv_buff, mb_usart->recv_buff_size);
+    uint16_t len = mb_usart->recv_len;
+    if (len == 0 || len > mb_usart->recv_buff_size)
+        len = mb_usart->recv_buff_size;
+    MotorBenchUartStreamFeed(mb_usart->recv_buff, len);
     memset(mb_usart->recv_buff, 0, mb_usart->recv_buff_size);
 }
 
@@ -1728,6 +1749,64 @@ static void MotorBenchDispatch(uint8_t *buf, uint16_t len)
         }
         i += frame_len;
     }
+}
+
+/**
+ * @brief UART 字节流重组:拼接分片并只分发完整帧
+ *
+ * @note 与 MotorBenchDispatch 的扫描规则保持一致,但跨回调保留尾部;
+ *   发给 Dispatch 的始终是单个完整帧,避免重复解析先前数据。
+ */
+static void MotorBenchUartStreamFeed(uint8_t *buf, uint16_t len)
+{
+    uint16_t append = len;
+    if (append > (uint16_t)(MB_UART_STREAM_MAX - mb_uart_stream_len))
+    {
+        LOGWARNING("[motor_bench] uart stream overflow: dropping %u pending bytes",
+                   (unsigned)mb_uart_stream_len);
+        mb_uart_stream_len = 0;
+        if (append > MB_UART_STREAM_MAX)
+            append = MB_UART_STREAM_MAX;
+    }
+    if (append > 0)
+    {
+        memcpy(mb_uart_stream + mb_uart_stream_len, buf, append);
+        mb_uart_stream_len = (uint16_t)(mb_uart_stream_len + append);
+    }
+    uint8_t *data = mb_uart_stream;
+    uint16_t total = mb_uart_stream_len;
+    uint16_t i = 0;
+    while (i < total)
+    {
+        if (data[i] != MB_FRAME_HEAD)
+        {
+            i++;
+            continue;
+        }
+        if (total - i < 5)
+            break;
+        uint8_t payload_len = data[i + 2];
+        if (payload_len > MB_PAYLOAD_MAX)
+        {
+            i++;
+            continue;
+        }
+        uint16_t frame_len = (uint16_t)(5 + payload_len);
+        if (total - i < frame_len)
+            break;
+        uint8_t crc = crc_8(&data[i + 1], (uint16_t)(2 + payload_len));
+        if (crc != data[i + 3 + payload_len] || data[i + 3 + payload_len + 1] != MB_FRAME_TAIL)
+        {
+            i++;
+            continue;
+        }
+        MotorBenchDispatch(&data[i], frame_len);
+        i += frame_len;
+    }
+    uint16_t remain = (uint16_t)(total - i);
+    if (remain > 0 && i > 0)
+        memmove(data, data + i, remain);
+    mb_uart_stream_len = remain;
 }
 
 /* ---------------- 各帧处理 ---------------- */

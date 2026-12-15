@@ -113,6 +113,8 @@ if (!process.versions.electron) {
       broadcast({ type: 'ports', ports: [{ path: 'MOCK-USB', manufacturer: 'Motor Bench CDC' }] });
       await until(() => evaluate('!document.querySelector("#openPort").disabled'), 'port available');
       await click('#openPort');
+      assert.deepEqual(commands.find(c => c.type === 'openSerial'),
+        { type: 'openSerial', path: 'MOCK-USB', baud: 115200 }, 'serial profile uses 115200 8-N-1 defaults');
       assert.equal(commands.filter(c => c.type === 'enable').length, 0);
       broadcast({ type: 'serial', open: true, path: 'MOCK-USB' });
       await until(() => evaluate('document.querySelector("#guideTitle").textContent.includes("等待控制板")'), 'serial without board response');

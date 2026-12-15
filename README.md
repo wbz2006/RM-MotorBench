@@ -4,7 +4,7 @@
 
 ![RM-MotorBench 整机接线一览：电池 → 分电板 → 开发板 C 型 → CAN 电机（C610 + M2006），开发板 USB 连电脑](docs/images/overview-photo.png)
 
-网页设定电机种类与转速，指令经 **USB CDC 或 ESP32-S3 Wi-Fi TCP 桥**下发到永久烧录固件的开发板（A 板默认 UART7 连接 ESP32-S3，C 板和达妙 MC02 使用 USB CDC；MC02 已完成源码迁移和编译，待实机验证），
+网页设定电机种类与转速，指令经 **USB CDC 或 ESP32-S3 Wi-Fi TCP 桥**下发到永久烧录固件的开发板（A 板默认 UART7 连接 ESP32-S3，C 板和达妙 MC02 默认使用 USB CDC（MC02 可选 USART1 PA9/PA10，115200 8-N-1）；MC02 已完成源码迁移和编译，待实机验证），
 由开发板驱动 CAN 总线上的常见无刷电机，转速、电流、温度**实时回传**。
 实验室里机械组想测一颗电机，不用再找电控组改代码、烧板子 —— 配置全在网页上，测试变成点几下的事；
 也适合发射机构简单测试（射频换算 + 拨弹盘实测）和自旋靶车（正弦/阶梯速度输出）这类场景。
@@ -41,7 +41,7 @@
 |---|---|
 | 前端 | 原生 Web UI（无框架依赖） |
 | 桥接 | Node + WebSocket + serialport |
-| 传输 | A 板默认 UART7 + ESP32-S3 Wi-Fi TCP 桥；C 板 / MC02 使用 USB CDC（MC02 使用 HS 外设的全速模式） |
+| 传输 | A 板默认 UART7 + ESP32-S3 Wi-Fi TCP 桥；C 板使用 USB CDC；MC02 默认 USB CDC（HS 外设全速模式），可切换 USART1（PA9/PA10，115200 8-N-1，DMA 收发） |
 | 控制 | A 板 STM32F427IIH6 / C 板 STM32F407IGH6 / MC02 STM32H723VGT6 |
 | 驱动 | CAN 总线，支持常见的无刷电机 |
 

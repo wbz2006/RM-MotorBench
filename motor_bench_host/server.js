@@ -397,7 +397,9 @@ async function openSerial(portPath, baud) {
       const isTcp = portPath.startsWith('TCP://');
       const tcp = isTcp ? parseTcpPath(portPath) : null;
       const Port = isTcp ? TcpPort : SerialPort;
-      const options = isTcp ? { ...tcp, autoOpen: true } : { path: portPath, baudRate: baud, autoOpen: true };
+      const options = isTcp
+        ? { ...tcp, autoOpen: true }
+        : { path: portPath, baudRate: baud, dataBits: 8, stopBits: 1, parity: 'none', autoOpen: true };
       const sp = new Port(
         options,
         (err) => {

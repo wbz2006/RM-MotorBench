@@ -23,14 +23,33 @@
 | 接收过滤器 | 每条总线独立 14 个标准 ID 过滤器，动态登记、删除及复用 |
 | 发送 | 每条总线 3 个 FIFO 槽，自动重发；共用 10 ms 过期取消和有界等待逻辑 |
 | 总线关闭恢复 | 中止旧发送请求后清 INIT，请求硬件执行标准总线恢复；电机重新上线保持原有停机保护 |
-| USB | HS 外设、内置 PHY、全速 CDC，PA11 DM / PA12 DP，DMA 关闭 |
+| USB | HS 外设、内置 PHY、全速 CDC，PA11 DM / PA12 DP，DMA 关闭；默认链路 |
+| USART1（可选） | PA9 TX / PA10 RX，AF7，RX/TX DMA（DMA2 Stream3/2），115200 8-N-1；在 `application/robot_def.h` 切换链路宏后重新编译 |
 | USB 标识 | VID:PID `0483:5740`，产品名 `Motor Bench CDC MC02` |
 | 心跳板型 | `board_flags & 0x60 == 0x60`，网页显示“MC02 板在线” |
 | DWT | 按 `SystemCoreClock` 换算，解锁 Cortex-M7 计数器，恢复调试器断开后被清除的使能 |
 
 `Core/Inc/can.h` 与 `bsp/can/bsp_can_hal.c` 将共用电机驱动的 bxCAN API 转接到 H7 HAL，发送和接收均使用经典标准帧。拒收未登记 ID、远程帧和扩展帧，避免将 CAN FD 长载荷写入共用驱动的 8 字节缓存。
 
-保留本工程生成的外设、引脚、启动和链接配置，不覆盖为 F4 文件。UART 外设保留生成配置，测试台链路仅使用 USB，未开放 UART DMA 通信。
+保留本工程生成的外设、引脚、启动和链接配置，不覆盖为 F4 文件。默认链路为 USB CDC；需要无线数传/外部 USB 转串口时，可把
+`application/robot_def.h` 的 `MOTOR_BENCH_LINK_USB` 注释掉并启用 `MOTOR_BENCH_LINK_UART`，复用 USART1（PA9/PA10）的 DMA
+收发与同一套协议、心跳和安全停机逻辑。
+
+## USART1 串口链路（可选）
+
+默认固件仍经板载 USB CDC 连接上位机。需要串口链路时：
+
+1. 在 `application/robot_def.h` 中切换为 `MOTOR_BENCH_LINK_UART`（注释掉 `MOTOR_BENCH_LINK_USB`），
+   波特率宏 `MOTOR_BENCH_UART_BAUD_RATE` 固定为 `115200U`。
+2. 用 3.3 V USB 转串口模块交叉连接：模块 RX ← MC02 PA9（USART1_TX），
+   模块 TX → MC02 PA10（USART1_RX），双方共地。
+3. 重新编译烧录后，在上位机选择该串口并直接点击“连接”（115200、8-N-1，与 A 板桥接/UART 一致）。
+   网页会按心跳板型位显示“MC02 板在线”。
+
+固件 `MX_USART1_UART_Init()` 生成配置为 8 数据位、1 停止位、无校验、无流控，USART1 接收使用
+`HAL_UARTEx_ReceiveToIdle_DMA`，发送在存在 TX DMA 通道时自动走 DMA，否则退回中断发送。心跳超时（约 1.5 秒）
+会停止全部电机并关闭门闩，重新发心跳后不会自动使能，需要手动重新使能。无线数传/桥接器只需把串口参数设为
+115200 8-N-1 并透传字节流即可，协议与 USB 完全相同。
 
 ## 构建和下载
 
@@ -79,6 +98,7 @@ npm run test:motor-state
 npm run test:integration
 npm run test:fdcan
 npm run test:mc02-usb
+npm run test:mc02-uart
 npm run test:firmware-parity
 Remove-Item Env:MOTORBENCH_FIRMWARE
 ```

@@ -626,8 +626,22 @@ void MotorBenchAppInit(void)
     MotorBenchSetMotorFactory(BenchMotorFactory, BenchMotorDestroy);
     LOGINFO("[motor_bench_app] dynamic motor factory registered, inventory starts empty");
 
-    /* C board host connection: USB OTG FS CDC, after BSP/DWT initialization. */
+    /*
+     * 注册上位机通信通道。
+     *
+     * 默认使用板载 USB CDC(HS 外设全速模式)。需要经 USB 转串口模块连接
+     * USART1(PA9 TX / PA10 RX)时,把 robot_def.h 中的链路宏切换为
+     * MOTOR_BENCH_LINK_UART;串口参数与上位机一致:115200、8-N-1。
+     */
+#if defined(MOTOR_BENCH_LINK_USB)
     MotorBenchInitUSB();
+#elif defined(MOTOR_BENCH_LINK_UART)
+    huart1.Init.BaudRate = MOTOR_BENCH_UART_BAUD_RATE;
+    if (HAL_UART_Init(&huart1) != HAL_OK) Error_Handler();
+    MotorBenchInit(&huart1);
+#else
+#error "请在 robot_def.h 中定义 MOTOR_BENCH_LINK_USB 或 MOTOR_BENCH_LINK_UART"
+#endif
 
     LOGINFO("[motor_bench_app] init done, link=%d, inventory=%d motors",
             MotorBenchGetLinkType(), MotorBenchGetInventoryCount());

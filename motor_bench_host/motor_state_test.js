@@ -49,7 +49,7 @@ const stubs = {
 static inline uint32_t __get_PRIMASK(void) { return 0; }
 static inline void __disable_irq(void) {}
 static inline void __set_PRIMASK(uint32_t value) { (void)value; }
-typedef struct { int gState; } UART_HandleTypeDef;
+typedef struct { int gState; void *hdmatx; void *hdmarx; } UART_HandleTypeDef;
 #define HAL_UART_STATE_READY 0
 uint32_t HAL_GetTick(void);
 `,
@@ -202,6 +202,7 @@ void USARTSend(USARTInstance *u, uint8_t *data, uint16_t len, USART_TRANSFER_MOD
 USARTInstance *USARTRegister(USART_Init_Config_s *c) {
     uart_instance.usart_handle = c->usart_handle;
     uart_instance.recv_buff_size = c->recv_buff_size;
+    uart_instance.recv_len = 0;
     uart_instance.module_callback = c->module_callback;
     return &uart_instance;
 }
@@ -1371,7 +1372,83 @@ static int reconnect(void) {
     return failures ? 1 : 0;
 }
 #endif
+static void fill_uart_hex(const char *hex) {
+    unsigned len = (unsigned)strlen(hex) / 2;
+    CHECK(len <= sizeof(uart_instance.recv_buff));
+    for (unsigned i = 0; i < len; ++i) {
+        unsigned byte;
+        sscanf(hex + i * 2, "%2x", &byte);
+        uart_instance.recv_buff[i] = (uint8_t)byte;
+    }
+    uart_instance.recv_len = (uint16_t)len;
+}
+static void feed_uart_hex_part(const char *hex, unsigned from_byte, unsigned count) {
+    memset(uart_instance.recv_buff, 0, sizeof(uart_instance.recv_buff));
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned byte;
+        sscanf(hex + (from_byte + i) * 2, "%2x", &byte);
+        uart_instance.recv_buff[i] = (uint8_t)byte;
+    }
+    uart_instance.recv_len = (uint16_t)count;
+    uart_instance.module_callback();
+}
+static int uart_dma_link(const char *heartbeat_hex, const char *unbind_hex) {
+    UART_HandleTypeDef uart = { .gState = HAL_UART_STATE_READY, .hdmatx = (void *)1, .hdmarx = (void *)1 };
+    MotorBenchInit(&uart);
+    unsigned hb_bytes = (unsigned)strlen(heartbeat_hex) / 2;
+    /* Frame split across two UART IDLE/DMA callbacks must be reassembled. */
+    feed_uart_hex_part(heartbeat_hex, 0, 2);
+    CHECK(uart_sends == 0);
+    feed_uart_hex_part(heartbeat_hex, 2, hb_bytes - 2);
+    CHECK(uart_sends == 1);
+    CHECK(uart_mode == USART_TRANSFER_DMA);
+    CHECK(uart_output_len == 13 && uart_output[0] == 0xa5 && uart_output[12] == 0x5a);
+    /* A second complete heartbeat plus a trailing unbind beyond recv_len:
+     * only the heartbeat bytes in this event may be parsed. */
+    uart.gState = HAL_UART_STATE_READY;
+    fill_uart_hex(heartbeat_hex);
+    const char *unbind = unbind_hex;
+    unsigned unbind_bytes = (unsigned)strlen(unbind) / 2;
+    for (unsigned i = 0; i < unbind_bytes; ++i) {
+        unsigned byte;
+        sscanf(unbind + i * 2, "%2x", &byte);
+        uart_instance.recv_buff[hb_bytes + i] = (uint8_t)byte;
+    }
+    uart_instance.module_callback();
+    CHECK(uart_sends == 2);
+    /* Bytes beyond recv_len belong to the next UART event and must not be parsed. */
+    DJIMotorInstance *m = make_motor(0, 1, 1);
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    CHECK(MotorBenchSetRef(0, 1000) == MB_OK);
+    tick();
+    CHECK(output(m) != 0);
+    /* Heartbeat timeout stops all motors and closes the gate. */
+    for (unsigned i = 0; i < 151; ++i) DaemonTask();
+    tick();
+    CHECK(output(m) == 0);
+    MB_TelemetryItem_s item;
+    CHECK(MotorBenchGetMeasure(0, &item) == MB_OK && !(item.status & 2));
+    /* Reconnect (new heartbeat) must not auto-enable. */
+    uart.gState = HAL_UART_STATE_READY;
+    fill_uart_hex(heartbeat_hex);
+    uart_instance.module_callback();
+    CHECK(uart_sends == 3);
+    CHECK(MotorBenchSetRef(0, 1000) == MB_ERR_NOT_ENABLED);
+    tick();
+    CHECK(output(m) == 0);
+    memset(m->motor_can_instance->rx_buff, 0, 8);
+    m->motor_can_instance->rx_len = 8;
+    m->motor_can_instance->can_module_callback(m->motor_can_instance);
+    CHECK(MotorBenchSetEnable(0, 1) == MB_OK);
+    CHECK(MotorBenchSetRef(0, 1000) == MB_OK);
+    tick();
+    CHECK(output(m) != 0);
+    CHECK(MotorBenchGetInventoryCount() == 1);
+    if (!failures) puts("PASS UART DMA transport uses actual recv_len, stops on link loss and requires manual enable after reconnect");
+    return failures ? 1 : 0;
+}
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "uart-dma-link")) return uart_dma_link(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "uart-heartbeat")) {
         UART_HandleTypeDef uart = { .gState = HAL_UART_STATE_READY };
         MotorBenchInit(&uart);
@@ -1843,6 +1920,11 @@ int main(void) {
   const mcu = { 'motorbench-a': 'STM32F427xx', 'motorbench-c': 'STM32F407xx', 'motorbench-mc02': 'STM32H723xx' }[board];
   execFileSync(compiler, ['-std=gnu11', `-D${mcu}`, '-O1', '-ffunction-sections', '-fdata-sections',
     ...includes, main, ...sources, '-Wl,--gc-sections', '-lm', '-o', exe], { env, stdio: 'pipe' });
+  {
+    const output = execFileSync(exe, ['uart-dma-link', buildHeartbeat().toString('hex'), buildUnbind(0).toString('hex')],
+      { env, encoding: 'utf8', stdio: 'pipe' });
+    process.stdout.write(output);
+  }
   if (path.basename(root) === 'motorbench-a') {
     const output = execFileSync(exe, ['uart-heartbeat', buildHeartbeat().toString('hex')], { env, encoding: 'utf8', stdio: 'pipe' });
     const wire = output.match(/UART_HEARTBEAT_WIRE ([0-9a-f]+)/)[1];
