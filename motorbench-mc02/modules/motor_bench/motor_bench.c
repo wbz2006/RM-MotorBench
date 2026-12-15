@@ -491,6 +491,28 @@ uint8_t MotorBenchGetLinkType(void)
  *       rx_id 冲突由 CANRegister() 直接拒绝并返回 NULL,
  *       由 MotorBenchAddMotor 转成错误码,不在这里重复判断。
  */
+/**
+ * @brief DJI 电调拨码 ID 的硬件上限
+ *
+ * @note GM6020 的 3 位拨码只能表示 1~7(000 无效),0x2FF 的 ID8 槽位
+ *   仅 C620/C610(M3508/M2006)使用。超过范围在创建实例前拒绝,
+ *   避免占用 CAN 过滤器/实例池后才发现电调无法匹配。
+ * @return 上限;非 DJI 型号返回 0(不适用)
+ */
+static uint8_t MotorBenchDjiIdMax(MB_MotorKind_e kind)
+{
+    switch (kind)
+    {
+    case MB_MOTOR_GM6020:
+        return 7;
+    case MB_MOTOR_M3508:
+    case MB_MOTOR_M2006:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
 uint8_t MotorBenchRegisterMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_id, uint16_t rx_id, Closeloop_Type_e outer_loop, void *instance)
 {
     if (mb_inventory_used >= MB_CHANNEL_MAX)
@@ -501,6 +523,12 @@ uint8_t MotorBenchRegisterMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t mo
     if (!instance || (can_bus != 1 && can_bus != 2) || kind == MB_MOTOR_NONE || kind > MB_MOTOR_DM8009P)
     {
         LOGERROR("[motor_bench] register failed: bad param kind=%d bus=%d id=%d", (int)kind, can_bus, motor_id);
+        return MB_ERR_BAD_PARAM;
+    }
+    uint8_t id_max = MotorBenchDjiIdMax(kind);
+    if (id_max != 0 && (motor_id < 1 || motor_id > id_max))
+    {
+        LOGERROR("[motor_bench] register failed: kind %d id %d out of range 1..%d", (int)kind, motor_id, id_max);
         return MB_ERR_BAD_PARAM;
     }
     /* 同一总线上不允许重复登记同一 ID */
@@ -656,6 +684,12 @@ uint8_t MotorBenchAddMotor(MB_MotorKind_e kind, uint8_t can_bus, uint8_t motor_i
     if ((can_bus != 1 && can_bus != 2) || kind == MB_MOTOR_NONE || kind > MB_MOTOR_DM8009P || motor_id == 0)
     {
         LOGERROR("[motor_bench] add rejected: bad param kind=%d bus=%d id=%d", (int)kind, can_bus, motor_id);
+        return MB_ERR_BAD_PARAM;
+    }
+    uint8_t id_max = MotorBenchDjiIdMax(kind);
+    if (id_max != 0 && motor_id > id_max)
+    {
+        LOGERROR("[motor_bench] add rejected: kind %d id %d out of range 1..%d", (int)kind, motor_id, id_max);
         return MB_ERR_BAD_PARAM;
     }
 
